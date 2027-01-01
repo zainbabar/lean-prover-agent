@@ -21,7 +21,7 @@ RETRY = """The proof (Round {}) is not correct. Following is the compilation err
 Before producing the Lean 4 code to formally prove the given theorem, provide a detailed analysis of the error message."""
 
 
-def solve(name, statement, tries, blind, live):
+def solve(name, statement, tries, mode, live):
     messages = [first_message(statement)]
     attempts = []
 
@@ -54,11 +54,16 @@ def solve(name, statement, tries, blind, live):
         if live:
             print("\n\n".join(result["errors"]))
 
-        # feedback mode: show the model its last answer and what lean said about it.
-        # blind mode: leave messages alone, so the next try starts from scratch
-        if not blind:
-            messages = [
-                first_message(statement),
+        # full: show the model every failed answer and what lean said about it.
+        # latest: only show it the last one.
+        # blind: leave messages alone, so the next try starts from scratch
+        if mode == "latest":
+            messages = messages[:1]
+        if mode == "full" and prompt_tokens + new_tokens > 28000:
+            # the model can only read 40960 tokens, so make room by dropping the oldest try
+            del messages[1:3]
+        if mode != "blind":
+            messages = messages + [
                 {"role": "assistant", "content": answer},
                 {"role": "user", "content": RETRY.format(i, result["feedback"])},
             ]
@@ -73,7 +78,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--tries", type=int, default=4)
     parser.add_argument(
-        "--blind", action="store_true", help="retry from scratch, without lean's errors"
+        "--mode",
+        choices=["full", "latest", "blind"],
+        default="full",
+        help="what a retry sees: every failed try, only the latest one, or nothing",
     )
     args = parser.parse_args()
 
@@ -83,7 +91,6 @@ if __name__ == "__main__":
     missing = [name for name in args.names if name not in valid]
     if missing:
         parser.error(f"not in the valid half of minif2f: {missing}")
-    mode = "blind" if args.blind else "feedback"
     (ROOT / "runs").mkdir(exist_ok=True)
 
     def run(name):
@@ -92,8 +99,8 @@ if __name__ == "__main__":
         if live:
             print(valid[name]["statement"])
         statement = HEADER + valid[name]["statement"]
-        attempts = solve(name, statement, args.tries, args.blind, live)
-        out = ROOT / "runs" / f"{name}_{mode}_{time.strftime('%m%d_%H%M%S')}.json"
+        attempts = solve(name, statement, args.tries, args.mode, live)
+        out = ROOT / "runs" / f"{name}_{args.mode}_{time.strftime('%m%d_%H%M%S')}.json"
         out.write_text(json.dumps(attempts, indent=2, ensure_ascii=False))
         solved = "solved" if attempts[-1]["ok"] else "not solved"
         print(f"\n{name}: {solved} after {len(attempts)} tries, saved to {out}")
