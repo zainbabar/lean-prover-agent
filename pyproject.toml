@@ -17,6 +17,11 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cu130" }
 
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+]
+
 # uv's own python has the header files the speed-up code needs to compile
 [tool.uv]
 python-preference = "only-managed"

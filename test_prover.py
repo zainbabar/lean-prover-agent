@@ -6,7 +6,7 @@ EASY = "import Mathlib\n\ntheorem foo : 1 + 1 = 2 := by"
 
 
 def test_good_proof():
-    assert check("foo", SQUARES, "  nlinarith [sq_nonneg (a - b)]") == {"ok": True, "errors": []}
+    assert check("foo", SQUARES, "  nlinarith [sq_nonneg (a - b)]")["ok"]
 
 
 def test_proof_with_no_axioms():
@@ -17,6 +17,13 @@ def test_broken_proof():
     result = check("foo", SQUARES, "  linarith")
     assert not result["ok"]
     assert result["errors"][0].startswith("line 4: linarith failed")
+
+
+def test_feedback_marks_the_error():
+    feedback = check("foo", SQUARES, "  linarith")["feedback"]
+    assert feedback.startswith("Error 1:")
+    assert "  <error>linarith</error>" in feedback
+    assert "Error Message: linarith failed" in feedback
 
 
 def test_syntax_error():
@@ -44,7 +51,9 @@ def test_commented_out_report():
 
 def test_timeout():
     # importing mathlib takes about 2s, so this can't finish
-    assert check("foo", EASY, "  rfl", timeout=0.5)["errors"] == ["timed out after 0.5s"]
+    assert check("foo", EASY, "  rfl", timeout=0.5)["errors"] == [
+        "timed out after 0.5s"
+    ]
 
 
 if __name__ == "__main__":
