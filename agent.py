@@ -6,13 +6,16 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
 
-from model import ask_model, first_message, get_proof
+from model import ask_model, connect, first_message, get_proof, wake_up
 from prover import HEADER, check
 
 ROOT = Path(__file__).parent
 
 # the machine is shared, so only run a few copies of lean at a time
 LEAN_SLOTS = threading.Semaphore(4)
+
+# how many problems to work on at once. the h100 has much more memory for them
+AT_ONCE = {"gx10": 16, "modal": 32}
 
 # the most tokens the model can handle at once, with the problem, the history and its answer
 WINDOW = 40960
@@ -25,7 +28,7 @@ RETRY = """The proof (Round {}) is not correct. Following is the compilation err
 Before producing the Lean 4 code to formally prove the given theorem, provide a detailed analysis of the error message."""
 
 
-def solve(name, statement, tries, mode, live, out):
+def solve(server, name, statement, tries, mode, live, out):
     first = first_message(HEADER + statement)
     history = []  # the failed tries that the model gets to see
     attempts = []
@@ -36,7 +39,7 @@ def solve(name, statement, tries, mode, live, out):
         messages = [first]
         for old in history:
             messages += old["messages"]
-        answer, prompt_tokens, new_tokens, finished = ask_model(messages, live)
+        answer, prompt_tokens, new_tokens, finished = ask_model(server, messages, live)
         if i == 0:
             first_tokens = prompt_tokens
 
@@ -54,6 +57,7 @@ def solve(name, statement, tries, mode, live, out):
             result = {"ok": False, "errors": [error], "feedback": error}
         attempts.append(
             {
+                "server": server["name"],
                 "answer": answer,
                 "helpers": helpers,
                 "proof": proof,
@@ -117,6 +121,12 @@ if __name__ == "__main__":
         default="full",
         help="what a retry sees: every failed try, only the latest one, or nothing",
     )
+    parser.add_argument(
+        "--server",
+        choices=["gx10", "modal"],
+        default="gx10",
+        help="where the model runs: here, or on a rented gpu that costs money",
+    )
     args = parser.parse_args()
 
     # only the valid half, so we can't touch the test problems by accident
@@ -127,6 +137,9 @@ if __name__ == "__main__":
         parser.error(f"not in the valid half of minif2f: {missing}")
     (ROOT / "runs").mkdir(exist_ok=True)
 
+    server = connect(args.server)
+    wake_up(server)
+
     def run(name):
         # with one problem we can watch it live, with more the text would get mixed up
         live = len(args.names) == 1
@@ -135,7 +148,7 @@ if __name__ == "__main__":
         out = ROOT / "runs" / f"{name}_{args.mode}_{time.strftime('%m%d_%H%M%S')}.json"
         try:
             attempts = solve(
-                name, valid[name]["statement"], args.tries, args.mode, live, out
+                server, name, valid[name]["statement"], args.tries, args.mode, live, out
             )
         except (OSError, HTTPException) as error:
             # one broken request shouldn't stop the other problems
@@ -144,6 +157,5 @@ if __name__ == "__main__":
         solved = "solved" if attempts[-1]["ok"] else "not solved"
         print(f"\n{name}: {solved} after {len(attempts)} tries, saved to {out}")
 
-    # all problems go at the same time, the server takes up to 16 at once
-    with ThreadPoolExecutor(16) as pool:
+    with ThreadPoolExecutor(AT_ONCE[args.server]) as pool:
         list(pool.map(run, args.names))

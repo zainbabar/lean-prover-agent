@@ -32,6 +32,19 @@ uv run agent.py mathd_algebra_10                     # watch it prove one
 uv run agent.py mathd_algebra_116 mathd_algebra_13   # or a few at once
 ```
 
+### Faster, on a rented GPU
+
+The GX10 is slow for quick experiments, so the model can also run on an H100 from [Modal](https://modal.com). It turns on when a request comes in and off after a minute without one. Lean still runs locally.
+
+```bash
+uv run modal setup
+uv run modal deploy server/modal_server.py
+mkdir -p ~/.config/lean-prover
+(umask 077; uv run modal workspace proxy-tokens create --name lean-prover --json > ~/.config/lean-prover/modal_token.json)
+uv run modal workspace proxy-tokens allow YOUR_TOKEN_ID main   # the Modal-Key in that file
+uv run agent.py mathd_algebra_10 --server modal
+```
+
 `uv run test_prover.py` tests the checker and `uv run test_agent.py` tests the retry loop.
 
 Lean and Mathlib are pinned to the June 2024 versions the model was built around. Newer ones rename lemmas, which breaks proofs that should pass.

@@ -1,11 +1,15 @@
 import json
 import re
+import sys
+import time
+import urllib.error
 import urllib.request
+from pathlib import Path
 
 from prover import HEADER, check
 
 MODEL = "Goedel-LM/Goedel-Prover-V2-8B"
-SERVER = "http://127.0.0.1:8017/v1/chat/completions"
+MODAL_PASSWORD = Path.home() / ".config" / "lean-prover" / "modal_token.json"
 
 # the exact wording goedel was trained on, so don't reword it
 PROMPT = """Complete the following Lean 4 code:
@@ -22,9 +26,51 @@ def first_message(statement):
     return {"role": "user", "content": PROMPT.format(statement + "\n  sorry")}
 
 
-def ask_model(messages, live=False):
+def connect(name):
+    # the model runs on one of two servers, and both get the same requests.
+    # gx10: free, started by hand with server/start.sh
+    # modal: a rented h100, turns itself on and off. see server/modal_server.py
+    if name == "gx10":
+        return {"name": name, "url": "http://127.0.0.1:8017", "headers": {}}
+    import modal  # only needed here, and slow to load
+
+    url = modal.Server.from_name("lean-prover", "Server").get_url()
+    password = json.loads(MODAL_PASSWORD.read_text())
+    headers = {k: password[k] for k in ["Modal-Key", "Modal-Secret"]}
+    return {"name": name, "url": url, "headers": headers}
+
+
+def send(server, path, body=None):
+    headers = {"Content-Type": "application/json", **server["headers"]}
+    data = json.dumps(body).encode() if body else None
+    request = urllib.request.Request(server["url"] + path, data, headers)
+    start = time.time()
+    while True:
+        try:
+            # give up if the server goes quiet for 5 minutes
+            return urllib.request.urlopen(request, timeout=300)
+        except urllib.error.HTTPError as error:
+            # 503 means the rented gpu is still waking up. asking is what wakes it
+            if error.code != 503 or time.time() - start > 15 * 60:
+                raise
+            time.sleep(3)
+
+
+def wake_up(server):
+    if server["name"] == "modal":
+        print("waking up the rented gpu, this can take about 2 minutes")
+    try:
+        send(server, "/health").close()
+    except urllib.error.HTTPError:
+        raise
+    except urllib.error.URLError:
+        if server["name"] != "gx10":
+            raise
+        sys.exit("can't reach the model. is server/start.sh running?")
+
+
+def ask_model(server, messages, live=False):
     # messages is the chat so far, a list of {"role": "user" or "assistant", "content": text}.
-    # the model itself runs in server/start.sh, which has to be on
     # there's no max_tokens, so an answer can use all the room that's left in the window
     body = {
         "model": MODEL,
@@ -34,14 +80,10 @@ def ask_model(messages, live=False):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    request = urllib.request.Request(
-        SERVER, json.dumps(body).encode(), {"Content-Type": "application/json"}
-    )
     answer = ""
     usage = None
     finished = False
-    # give up if the server goes quiet for 5 minutes
-    with urllib.request.urlopen(request, timeout=300) as response:
+    with send(server, "/v1/chat/completions", body) as response:
         # the answer comes in small pieces, one "data: {...}" line each
         for line in response:
             if not line.startswith(b"data: {"):
@@ -91,8 +133,10 @@ if __name__ == "__main__":
     name = "two_ab"
     statement = "theorem two_ab (a b : ℝ) : 2 * a * b ≤ a ^ 2 + b ^ 2 := by"
 
+    server = connect("gx10")
+    wake_up(server)
     print("\n--- the model is writing ---\n")
-    answer, _, _, _ = ask_model([first_message(HEADER + statement)], live=True)
+    answer, _, _, _ = ask_model(server, [first_message(HEADER + statement)], live=True)
 
     print("\n--- checking with lean ---\n")
     found = get_proof(name, answer)

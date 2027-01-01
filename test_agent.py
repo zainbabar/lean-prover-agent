@@ -15,7 +15,7 @@ def play(answers, mode="full"):
     # gives these answers one by one, and returns what the model saw each time
     seen = []
 
-    def fake_model(messages, live):
+    def fake_model(server, messages, live):
         seen.append("\n".join(m["content"] for m in messages))
         text, tokens, finished = answers[len(seen) - 1]
         return text, 300, tokens, finished
@@ -24,7 +24,9 @@ def play(answers, mode="full"):
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "out.json"
         statement = "theorem foo : 1 + 1 = 2 := by"
-        attempts = agent.solve("foo", statement, len(answers), mode, False, out)
+        attempts = agent.solve(
+            {"name": "fake"}, "foo", statement, len(answers), mode, False, out
+        )
     return attempts, seen
 
 
