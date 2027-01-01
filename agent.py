@@ -14,6 +14,9 @@ ROOT = Path(__file__).parent
 # the machine is shared, so only run a few copies of lean at a time
 LEAN_SLOTS = threading.Semaphore(4)
 
+# the most tokens the model can handle at once, with the problem, the history and its answer
+WINDOW = 40960
+
 # goedel's own wording for a retry
 RETRY = """The proof (Round {}) is not correct. Following is the compilation error message, where we use <error></error> to signal the position of the error.
 
@@ -23,13 +26,19 @@ Before producing the Lean 4 code to formally prove the given theorem, provide a 
 
 
 def solve(name, statement, tries, mode, live, out):
-    messages = [first_message(HEADER + statement)]
+    first = first_message(HEADER + statement)
+    history = []  # the failed tries that the model gets to see
     attempts = []
 
     for i in range(tries):
         if live:
             print(f"\n===== try {i + 1} of {tries}: the model is writing =====\n")
-        answer, prompt_tokens, new_tokens = ask_model(messages, live)
+        messages = [first]
+        for old in history:
+            messages += old["messages"]
+        answer, prompt_tokens, new_tokens, finished = ask_model(messages, live)
+        if i == 0:
+            first_tokens = prompt_tokens
 
         found = get_proof(name, answer)
         helpers, proof = found or ("", None)
@@ -39,6 +48,10 @@ def solve(name, statement, tries, mode, live, out):
         else:
             with LEAN_SLOTS:
                 result = check(name, statement, proof, helpers)
+        if not finished and not result["ok"]:
+            # all we have is a sketch, so what lean says about it doesn't mean much
+            error = "ran out of room before finishing the proof"
+            result = {"ok": False, "errors": [error], "feedback": error}
         attempts.append(
             {
                 "answer": answer,
@@ -46,6 +59,8 @@ def solve(name, statement, tries, mode, live, out):
                 "proof": proof,
                 "prompt_tokens": prompt_tokens,
                 "new_tokens": new_tokens,
+                "room": WINDOW - prompt_tokens,
+                "finished": finished,
                 **result,
             }
         )
@@ -60,19 +75,32 @@ def solve(name, statement, tries, mode, live, out):
         if live:
             print("\n\n".join(result["errors"]))
 
-        # full: show the model every failed answer and what lean said about it.
-        # latest: only show it the last one.
-        # blind: leave messages alone, so the next try starts from scratch
+        # full: the model sees every failed answer and what lean said about it.
+        # latest: only the last one. blind: nothing, so every try starts from scratch
+        if mode == "blind":
+            continue
+        if not finished:
+            # it needs more room, so clear everything and start over
+            history = []
+            continue
         if mode == "latest":
-            messages = messages[:1]
-        if mode == "full" and prompt_tokens + new_tokens > 28000:
-            # the model can only read 40960 tokens, so make room by dropping the oldest try
-            del messages[1:3]
-        if mode != "blind":
-            messages = messages + [
-                {"role": "assistant", "content": answer},
-                {"role": "user", "content": RETRY.format(i, result["feedback"])},
-            ]
+            history = []
+        history.append(
+            {
+                "messages": [
+                    {"role": "assistant", "content": answer},
+                    {"role": "user", "content": RETRY.format(i, result["feedback"])},
+                ],
+                # lean's errors are about 3 letters per token
+                "tokens": new_tokens + len(result["feedback"]) // 3,
+            }
+        )
+        # keep a quarter of the window free for the next answer, like goedel does
+        while (
+            history
+            and first_tokens + sum(x["tokens"] for x in history) > WINDOW * 3 / 4
+        ):
+            history.pop(0)
 
     return attempts
 

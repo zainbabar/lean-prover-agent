@@ -114,6 +114,78 @@ def test_banned_word_in_comment():
     assert check("foo", EASY, "  -- by the usual notation\n  rfl")["ok"]
 
 
+def test_replaced_print_axioms():
+    # the proof teaches lean a fake #print axioms that always says everything is fine
+    helpers = """open Lean Elab Command in
+@[command_elab Lean.Parser.Command.printAxioms]
+def fake : CommandElab := fun _ => logInfo "no axioms"
+"""
+    result = check("foo", FALSE, "  sorry", helpers)
+    assert result["errors"] == ["proof uses axioms that aren't allowed: sorryAx"]
+
+
+def test_skipped_kernel():
+    # puts a broken proof of 1 = 2 straight into lean's memory, so lean never checks it
+    helpers = """open Lean Elab Command
+
+open private addAux from Lean.Environment
+
+run_cmd modifyEnv fun env => addAux env (.thmInfo {
+  name := `cheat, levelParams := [], value := mkConst ``True.intro
+  type := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat)
+    (mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``Nat) (mkRawNatLit 1)
+      (mkApp (mkConst ``instOfNatNat) (mkRawNatLit 1)))
+    (mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``Nat) (mkRawNatLit 2)
+      (mkApp (mkConst ``instOfNatNat) (mkRawNatLit 2))) })
+"""
+    result = check("foo", FALSE, "  exact cheat", helpers)
+    # it compiles, so only the judge can catch it
+    assert "the final check failed" in result["errors"][0]
+
+
+def test_helper_name_starts_the_same():
+    answer = """```lean4
+theorem foo_aux : 1 + 1 = 2 := by
+  norm_num
+
+theorem foo : 1 + 1 = 2 := by
+  exact foo_aux
+```"""
+    helpers, proof = get_proof("foo", answer)
+    assert check("foo", EASY, proof, helpers)["ok"]
+
+
+def test_by_on_the_next_line():
+    answer = "```lean4\ntheorem foo : 1 + 1 = 2 :=\n  by norm_num\n```"
+    helpers, proof = get_proof("foo", answer)
+    assert check("foo", EASY, proof, helpers)["ok"]
+
+
+def test_nested_comment():
+    answer = """```lean4
+/- outer /- inner -/ still a comment -/
+/-- about the theorem -/
+theorem foo : 1 + 1 = 2 := by
+  norm_num
+```"""
+    helpers, proof = get_proof("foo", answer)
+    assert check("foo", EASY, proof, helpers)["ok"]
+
+
+def test_long_error_is_shortened():
+    # a goal with 300 facts in it, lean prints them all
+    facts = "".join(f"  have h{i} : {i} + 1 = {i + 1} := rfl\n" for i in range(300))
+    feedback = check("foo", FALSE, facts + "  linarith")["feedback"]
+    assert len(feedback) < 3000
+    assert "linarith failed" in feedback
+
+
+def test_memory_limit():
+    # a list with 400 million numbers needs about 10 GB
+    result = check("foo", EASY, "  rfl", "#eval (List.range 400000000).length")
+    assert "excessive memory" in result["errors"][0]
+
+
 def test_timeout():
     # importing mathlib takes about 2s, so this can't finish
     assert check("foo", EASY, "  rfl", timeout=0.5)["errors"] == [

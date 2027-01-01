@@ -8,7 +8,7 @@ I run everything locally on an ASUS Ascent GX10 with [Goedel-Prover-V2 8B](https
 
 1. `server/start.sh` loads the model once with vLLM and keeps it running. It can write 16 proofs at the same time.
 2. `model.py` asks the model for a proof.
-3. `prover.py` attaches the proof to the original theorem and runs Lean. It rejects `sorry`, extra axioms, timeouts and anything that changes the theorem.
+3. `prover.py` attaches the proof to the original theorem and compiles it. A second copy of Lean then checks the result, so a proof can't cheat by changing the theorem or Lean itself.
 4. `agent.py` sends the failed proofs and their errors back, with the broken spots marked, until a proof passes or it runs out of tries.
 
 By default a retry sees every earlier failure. `--mode latest` shows it only the last one, and `--mode blind` starts from scratch. Comparing them shows whether the errors help or whether extra attempts do all the work.
@@ -32,6 +32,6 @@ uv run agent.py mathd_algebra_10                     # watch it prove one
 uv run agent.py mathd_algebra_116 mathd_algebra_13   # or a few at once
 ```
 
-`uv run test_prover.py` runs the tests for the checker.
+`uv run test_prover.py` tests the checker and `uv run test_agent.py` tests the retry loop.
 
 Lean and Mathlib are pinned to the June 2024 versions the model was built around. Newer ones rename lemmas, which breaks proofs that should pass.
