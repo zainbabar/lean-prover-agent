@@ -108,20 +108,25 @@ def run_lean(args, code="", timeout=60, folder=None, mount="--ro-bind"):
     )
 
 
+def compile_clean(statement, folder):
+    # the theorem alone, without anything the model wrote. this always works, unless we broke something
+    goal_file = f"{folder}/goal.olean"
+    clean = f"{HEADER}{statement}\n  sorry\n"
+    try:
+        goal = run_lean(["--stdin", "-o", goal_file], clean, 60, folder, "--bind")
+    except subprocess.TimeoutExpired:
+        raise CheckerError("the theorem itself took too long to load") from None
+    if goal.returncode != 0:
+        raise CheckerError(f"the theorem itself doesn't load. {goal.stdout}")
+    return goal_file
+
+
 def judge(name, statement, proof_file, timeout):
     # the model's code could have changed what the theorem means, or even how lean behaves. so we
     # compile a clean copy of the theorem without any of it, and a separate lean compares the two
     # and checks the proof again. see lean/Judge.lean
     with tempfile.TemporaryDirectory() as folder:
-        goal_file = f"{folder}/goal.olean"
-        clean = f"{HEADER}{statement}\n  sorry\n"
-        args = ["--stdin", "-o", goal_file]
-        try:
-            goal = run_lean(args, clean, 60, folder, "--bind")
-        except subprocess.TimeoutExpired:
-            raise CheckerError("the theorem itself took too long to load") from None
-        if goal.returncode != 0:
-            raise CheckerError(f"the theorem itself doesn't load. {goal.stdout}")
+        goal_file = compile_clean(statement, folder)
         # the judge only gets to read, so put both files in one place
         shutil.copy(proof_file, f"{folder}/proof.olean")
         args = ["--run", "Judge.lean", goal_file, f"{folder}/proof.olean", name]
@@ -152,7 +157,13 @@ def check(name, statement, proof, helpers="", timeout=60):
             if "excessive memory" in out.stderr:
                 return fail("out of memory", ["the proof used too much memory"])
             if out.returncode != 0:
-                raise CheckerError(f"lean crashed. {shorten(out.stderr.strip())}")
+                # some proofs crash lean, like ones with a huge power. but it could also be us, so
+                # see if the theorem alone still works. 137 means something else killed lean
+                crash = f"lean crashed. {shorten(out.stderr.strip())}"
+                if out.returncode == 137:
+                    raise CheckerError(f"lean was killed. {crash}")
+                compile_clean(statement, folder)
+                return fail("lean crashed", [crash.split("\n")[0]], [crash])
             verdict = judge(name, statement, proof_file, timeout)
         except subprocess.TimeoutExpired:
             return fail("timed out", [f"timed out after {timeout}s"])

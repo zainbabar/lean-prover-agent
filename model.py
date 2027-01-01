@@ -10,6 +10,9 @@ from prover import HEADER, check
 
 MODEL = "Goedel-LM/Goedel-Prover-V2-8B"
 SAMPLING = {"temperature": 1.0, "top_p": 0.95}
+# give up when the server says nothing for this many seconds. when its memory is full it pauses
+# some answers until another one is done, and that can take a whole answer
+QUIET = {"gx10": 60 * 60, "modal": 10 * 60}
 MODAL_PASSWORD = Path.home() / ".config" / "lean-prover" / "modal_token.json"
 
 # the exact wording goedel was trained on, so don't reword it
@@ -50,8 +53,7 @@ def send(server, path, body=None):
     start = time.time()
     while True:
         try:
-            # give up if the server goes quiet for 5 minutes
-            return urllib.request.urlopen(request, timeout=300)
+            return urllib.request.urlopen(request, timeout=QUIET[server["name"]])
         except urllib.error.HTTPError as error:
             # 503 means the rented gpu is still waking up. asking is what wakes it
             if error.code != 503 or time.time() - start > 15 * 60:
@@ -122,22 +124,25 @@ def get_proof(name, answer):
     if not blocks:
         return None
     # the name has to end there, so a helper called foo_aux isn't mistaken for foo
-    parts = re.split(
-        rf"^theorem {name}(?![\w'.])", blocks[-1], maxsplit=1, flags=re.MULTILINE
-    )
+    # it can also be a lemma, or have tags like @[simp] in front. those go, our theorem has none
+    start = rf"^(?:@\[[^\]]*\]\s*)*(?:theorem|lemma)\s+{name}(?![\w'.])"
+    parts = re.split(start, blocks[-1], maxsplit=1, flags=re.MULTILINE)
     if len(parts) < 2:
         return None
     above, theorem = parts
-    proof = re.split(r":=\s*by\b", theorem, maxsplit=1)
+    proof = re.split(r":=", theorem, maxsplit=1)
     if len(proof) < 2:
         return None
+    # our theorem ends in "by", so a proof that doesn't start with one needs an exact
+    proof, had_by = re.subn(r"^\s*by\b", "", proof[1])
+    if not had_by:
+        proof = f"\n  exact {proof.lstrip()}"
     # the description right above the theorem has nothing to describe once we cut it here
     above = re.sub(r"/--((?!-/).)*-/\s*$", "", above, flags=re.DOTALL)
-    # our own header already has the imports and options
-    helpers = [
-        x for x in above.split("\n") if not x.startswith(("import ", "set_option "))
-    ]
-    return "\n".join(helpers).strip(), proof[1]
+    # our own header already has the imports and the time limit
+    ours = ("import ", "set_option maxHeartbeats ")
+    helpers = [x for x in above.split("\n") if not x.startswith(ours)]
+    return "\n".join(helpers).strip(), proof
 
 
 if __name__ == "__main__":

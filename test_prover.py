@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -187,6 +188,91 @@ def test_broken_checker_is_not_a_failed_proof():
     raise AssertionError("should have stopped")
 
 
+def test_proof_that_crashes_lean():
+    # lean itself dies on these. the theorem is fine, so it's the proof's fault and not ours
+    for proof in [
+        "  have h : (2 : ℕ) ^ (10 ^ 12) % 7 = 2 := by decide\n  rfl",
+        "  set_option maxRecDepth 1000000 in\n  have h : ∑ i in Finset.range 5000, i = 0 := by decide",
+    ]:
+        result = check("foo", EASY, proof)
+        assert result["reason"] == "lean crashed"
+        assert len(result["feedback"]) < 3000
+
+
+def test_crash_on_our_side():
+    # when the theorem doesn't compile without the proof either, something of ours is broken
+    real = prover.run_lean
+    dead = subprocess.CompletedProcess([], 1, stdout="", stderr="no sandbox")
+    killed = subprocess.CompletedProcess([], 137, stdout="", stderr="")
+    try:
+        for broken in [
+            lambda *args, **kwargs: dead,
+            # the machine ran out of memory and killed the proof, but the theorem still works
+            lambda args, *rest: killed if "--json" in args else real(args, *rest),
+        ]:
+            prover.run_lean = broken
+            try:
+                check("foo", EASY, "  rfl")
+            except prover.CheckerError:
+                continue
+            raise AssertionError("should have stopped")
+    finally:
+        prover.run_lean = real
+
+
+def test_proof_without_by():
+    for proof in ["rfl", "\n  have h : 1 = 1 := by rfl\n  rfl"]:
+        answer = f"```lean4\ntheorem foo : 1 + 1 = 2 := {proof}\n\n#check foo\n```"
+        helpers, proof = get_proof("foo", answer)
+        assert check("foo", EASY, proof, helpers)["ok"]
+
+
+def test_lemma_instead_of_theorem():
+    # the helper's name starts the same, and it has to stay a helper
+    answer = """```lean4
+lemma foo_aux : 1 + 1 = 2 := by
+  norm_num
+
+lemma foo : 1 + 1 = 2 := by
+  exact foo_aux
+```"""
+    helpers, proof = get_proof("foo", answer)
+    assert "foo_aux" in helpers
+    assert check("foo", EASY, proof, helpers)["ok"]
+
+
+def test_tag_on_the_theorem():
+    # our theorems start with a description, and lean doesn't allow a tag above one
+    statement = f"/-- about the theorem -/\n{EASY}"
+    for start in [
+        "@[simp] theorem",
+        "@[simp]\ntheorem",
+        "/-- mine -/\n@[simp, norm_cast] lemma",
+        "@[simp] @[norm_cast] theorem",
+    ]:
+        helper = "@[simp] lemma helper : 2 + 2 = 4 := by norm_num"
+        answer = f"```lean4\n{helper}\n\n{start} foo : 1 + 1 = 2 := by\n  rfl\n```"
+        found = get_proof("foo", answer)
+        assert found is not None, start
+        helpers, proof = found
+        assert helpers == helper, start
+        assert check("foo", statement, proof, helpers)["ok"], start
+
+
+def test_option_above_a_theorem():
+    # only the time limit is ours, other options can be needed for the proof to work
+    statement = "theorem foo : ∑ i in Finset.range 1000, i = 499500 := by"
+    answer = f"""```lean4
+set_option maxHeartbeats 0
+set_option maxRecDepth 100000 in
+{statement}
+  decide
+```"""
+    helpers, proof = get_proof("foo", answer)
+    assert "maxHeartbeats" not in helpers
+    assert check("foo", statement, proof, helpers)["ok"]
+
+
 def test_helper_name_starts_the_same():
     answer = """```lean4
 theorem foo_aux : 1 + 1 = 2 := by
@@ -243,10 +329,10 @@ def run(name):
 
 
 if __name__ == "__main__":
+    names = [name for name in list(globals()) if name.startswith("test_")]
+    # this one swaps out run_lean, so it can't run next to the others
+    names.remove("test_crash_on_our_side")
+    run("test_crash_on_our_side")
     # 4 at a time, each one starts its own lean
     with ThreadPoolExecutor(4) as pool:
-        list(
-            pool.map(
-                run, [name for name in list(globals()) if name.startswith("test_")]
-            )
-        )
+        list(pool.map(run, names))

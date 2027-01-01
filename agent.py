@@ -96,19 +96,21 @@ def one_try(server, name, statement, messages, live):
         "prompt_tokens": prompt_tokens,
         "new_tokens": new_tokens,
         "room": WINDOW - prompt_tokens,
+        "finished": finished,
         **result,
     }
 
 
-def solve(server, name, statement, tries, modes, live, folder):
+def solve(server, name, statement, tries, attempts, live, folder):
+    # attempts is {mode: []}, and every try gets added to it. that way the caller still has them
+    # if something breaks halfway
     first = first_message(HEADER + statement)
-    attempts = {mode: [] for mode in modes}
 
     for i in range(tries):
         # when two modes are about to send the exact same thing, ask once and give both the same
         # answer. full and latest only differ from try 3 on, so a lucky start helps them equally
         groups = {}
-        for mode in modes:
+        for mode in attempts:
             if attempts[mode] and attempts[mode][-1]["ok"]:
                 continue
             messages, seen = build_messages(server, first, attempts[mode], mode)
@@ -138,27 +140,34 @@ def solve(server, name, statement, tries, modes, live, folder):
         with ThreadPoolExecutor(len(groups)) as pool:
             list(pool.map(work, groups.values()))
 
-    return attempts
-
 
 def run_all(server, problems, tries, modes, folder):
     # problems is {name: statement}. returns True if nothing broke along the way
     results = {}
+    lock = threading.Lock()
 
     def run(name):
         # with one problem we can watch it live, with more the text would get mixed up
         live = len(problems) == 1 and len(modes) == 1
+        attempts = {mode: [] for mode in modes}
+        problem = None
         try:
-            attempts = solve(server, name, problems[name], tries, modes, live, folder)
+            solve(server, name, problems[name], tries, attempts, live, folder)
         except (OSError, HTTPException, ValueError, CheckerError) as error:
-            # something on our side broke. that isn't a wrong proof, so don't count it as one
-            results[name] = {mode: f"stopped: {error}" for mode in modes}
-        else:
-            results[name] = {
-                mode: f"solved on try {len(done)}" if done[-1]["ok"] else "not solved"
-                for mode, done in attempts.items()
-            }
-        save(f"{folder}/results.json", results)
+            problem = error
+        result = {}
+        for mode, done in attempts.items():
+            if done and done[-1]["ok"]:
+                result[mode] = f"solved on try {len(done)}"
+            elif len(done) == tries:
+                result[mode] = "not solved"
+            else:
+                # something on our side broke. that isn't a wrong proof, so don't count it as one
+                result[mode] = f"stopped: {problem}"
+        # one at a time, they all write the same file
+        with lock:
+            results[name] = result
+            save(f"{folder}/results.json", results)
 
     with ThreadPoolExecutor(AT_ONCE[server["name"]]) as pool:
         list(pool.map(run, problems))

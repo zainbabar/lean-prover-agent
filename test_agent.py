@@ -27,7 +27,8 @@ def play(write, modes=("full",), tries=3, tokens=1000):
     agent.count_tokens = lambda server, messages: tokens * len(messages)
     with tempfile.TemporaryDirectory() as folder:
         statement = "theorem foo : 1 + 1 = 2 := by"
-        agent.solve({"name": "gx10"}, "foo", statement, tries, modes, False, folder)
+        attempts = {mode: [] for mode in modes}
+        agent.solve({"name": "gx10"}, "foo", statement, tries, attempts, False, folder)
         files = Path(folder).glob("*.json")
         saved = {f.stem.split("_")[-1]: json.loads(f.read_text()) for f in files}
     return saved, seen
@@ -94,7 +95,7 @@ def test_server_error_in_the_middle():
     # the server can say sorry halfway through an answer, that isn't a wrong proof
     model.send = lambda *args: io.BytesIO(b'data: {"error": {"message": "broke"}}\n\n')
     try:
-        model.ask_model({"name": "fake"}, [])
+        model.ask_model({"name": "gx10"}, [])
     except ConnectionError as error:
         assert "broke" in str(error)
         return
@@ -116,6 +117,50 @@ def test_stopped_run_is_reported():
         assert not agent.run_all({"name": "gx10"}, good, 1, ["full"], folder)
         results = json.loads((Path(folder) / "results.json").read_text())
         assert results["foo"]["full"].startswith("stopped")
+
+
+def test_finished_is_saved():
+    saved, _ = play(lambda n: (GOOD, n == 2), tries=1)
+    assert saved["full"][0]["finished"] is False
+
+
+def test_problems_that_end_together():
+    # they all write results.json, and nothing may get lost or crash
+    def solved(server, name, statement, tries, attempts, live, folder):
+        for done in attempts.values():
+            done.append({"ok": True})
+
+    real, agent.solve = agent.solve, solved
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            problems = {f"p{i}": "" for i in range(50)}
+            assert agent.run_all({"name": "modal"}, problems, 1, ["full"], folder)
+            results = json.loads((Path(folder) / "results.json").read_text())
+            assert len(results) == 50
+    finally:
+        agent.solve = real
+
+
+def test_server_error_keeps_what_is_solved():
+    # full solves it on try 3, then the server dies while latest is on try 4
+    def model(server, messages, live):
+        if len(messages) == 5:
+            return GOOD, 300, 10, True
+        asked.append(1)
+        if len(asked) == 4:
+            raise ConnectionError("server died")
+        return wrong(len(asked))[0], 300, 10, True
+
+    asked = []
+    agent.ask_model = model
+    agent.count_tokens = lambda server, messages: 1
+    with tempfile.TemporaryDirectory() as folder:
+        problems = {"foo": "theorem foo : 1 + 1 = 2 := by"}
+        modes = ["full", "latest"]
+        assert not agent.run_all({"name": "gx10"}, problems, 4, modes, folder)
+        results = json.loads((Path(folder) / "results.json").read_text())
+    assert results["foo"]["full"] == "solved on try 3"
+    assert results["foo"]["latest"].startswith("stopped")
 
 
 if __name__ == "__main__":
