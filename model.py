@@ -1,11 +1,11 @@
+import json
 import re
-
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, TextStreamer
+import urllib.request
 
 from prover import HEADER, check
 
 MODEL = "Goedel-LM/Goedel-Prover-V2-8B"
+SERVER = "http://127.0.0.1:8017/v1/chat/completions"
 
 # the exact wording goedel was trained on, so don't reword it
 PROMPT = """Complete the following Lean 4 code:
@@ -17,44 +17,41 @@ Before producing the Lean 4 code to formally prove the given theorem, provide a 
 The plan should highlight key ideas, intermediate lemmas, and proof structures that will guide the construction of the final formal proof."""
 
 
-def load_model():
-    # the tokenizer turns text into numbers and back, the model predicts the next number
-    tokenizer = AutoTokenizer.from_pretrained(MODEL)
-    # use_kernels swaps in faster gpu code for a few layers, about 5% quicker here
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL, dtype=torch.bfloat16, device_map="cuda", use_kernels=True
-    )
-    return tokenizer, model
-
-
 def first_message(statement):
     # leave the proof as sorry and ask the model to fill it in
     return {"role": "user", "content": PROMPT.format(statement + "\n  sorry")}
 
 
-def ask_model(tokenizer, model, messages):
-    # messages is the chat so far, a list of {"role": "user" or "assistant", "content": text}
-    text = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
+def ask_model(messages, live=False):
+    # messages is the chat so far, a list of {"role": "user" or "assistant", "content": text}.
+    # the model itself runs in server/start.sh, which has to be on
+    body = {
+        "model": MODEL,
+        "messages": messages,
+        "max_tokens": 8192,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    request = urllib.request.Request(
+        SERVER, json.dumps(body).encode(), {"Content-Type": "application/json"}
     )
-    inputs = tokenizer(text, return_tensors="pt").to("cuda")
-    prompt_tokens = inputs["input_ids"].shape[1]
-
-    # the streamer prints the answer live as it's written
-    streamer = TextStreamer(tokenizer, skip_prompt=True)
-    output = model.generate(
-        **inputs,
-        max_new_tokens=8192,
-        do_sample=True,
-        temperature=1.0,
-        top_p=0.95,
-        top_k=0,
-        streamer=streamer,
-    )
-
-    # the output starts with our prompt, so cut that off
-    answer = tokenizer.decode(output[0, prompt_tokens:], skip_special_tokens=True)
-    return answer, prompt_tokens, output.shape[1] - prompt_tokens
+    answer = ""
+    with urllib.request.urlopen(request) as response:
+        # the answer comes in small pieces, one "data: {...}" line each
+        for line in response:
+            if not line.startswith(b"data: {"):
+                continue
+            piece = json.loads(line[6:])
+            if piece["choices"]:
+                text = piece["choices"][0]["delta"].get("content") or ""
+                answer += text
+                if live:
+                    print(text, end="", flush=True)
+            # the last piece has the token counts
+            usage = piece.get("usage") or {}
+    return answer, usage["prompt_tokens"], usage["completion_tokens"]
 
 
 def get_proof(name, answer):
@@ -73,11 +70,8 @@ if __name__ == "__main__":
     name = "two_ab"
     statement = HEADER + "theorem two_ab (a b : ℝ) : 2 * a * b ≤ a ^ 2 + b ^ 2 := by"
 
-    print("loading the model, takes about a minute and a half")
-    tokenizer, model = load_model()
-
     print("\n--- the model is writing ---\n")
-    answer, _, _ = ask_model(tokenizer, model, [first_message(statement)])
+    answer, _, _ = ask_model([first_message(statement)], live=True)
 
     print("\n--- checking with lean ---\n")
     proof = get_proof(name, answer)

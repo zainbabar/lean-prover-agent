@@ -1,12 +1,17 @@
 import argparse
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from model import ask_model, first_message, get_proof, load_model
+from model import ask_model, first_message, get_proof
 from prover import HEADER, check
 
 ROOT = Path(__file__).parent
+
+# the machine is shared, so only run a few copies of lean at a time
+LEAN_SLOTS = threading.Semaphore(4)
 
 # goedel's own wording for a retry
 RETRY = """The proof (Round {}) is not correct. Following is the compilation error message, where we use <error></error> to signal the position of the error.
@@ -16,20 +21,22 @@ RETRY = """The proof (Round {}) is not correct. Following is the compilation err
 Before producing the Lean 4 code to formally prove the given theorem, provide a detailed analysis of the error message."""
 
 
-def solve(tokenizer, model, name, statement, tries, blind):
+def solve(name, statement, tries, blind, live):
     messages = [first_message(statement)]
     attempts = []
 
     for i in range(tries):
-        print(f"\n===== try {i + 1} of {tries}: the model is writing =====\n")
-        answer, prompt_tokens, new_tokens = ask_model(tokenizer, model, messages)
+        if live:
+            print(f"\n===== try {i + 1} of {tries}: the model is writing =====\n")
+        answer, prompt_tokens, new_tokens = ask_model(messages, live)
 
         proof = get_proof(name, answer)
         if proof is None:
             error = "no complete Lean proof found in the answer"
             result = {"ok": False, "errors": [error], "feedback": error}
         else:
-            result = check(name, statement, proof)
+            with LEAN_SLOTS:
+                result = check(name, statement, proof)
         attempts.append(
             {
                 "answer": answer,
@@ -40,10 +47,12 @@ def solve(tokenizer, model, name, statement, tries, blind):
             }
         )
 
-        print(f"\n===== try {i + 1}: {'PASSED' if result['ok'] else 'FAILED'} =====\n")
+        passed = "PASSED" if result["ok"] else "FAILED"
+        print(f"\n===== {name}, try {i + 1}: {passed} ({new_tokens} tokens) =====")
         if result["ok"]:
             break
-        print("\n\n".join(result["errors"]))
+        if live:
+            print("\n\n".join(result["errors"]))
 
         # feedback mode: show the model its last answer and what lean said about it.
         # blind mode: leave messages alone, so the next try starts from scratch
@@ -59,7 +68,9 @@ def solve(tokenizer, model, name, statement, tries, blind):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("name", help="a problem from the valid half of minif2f")
+    parser.add_argument(
+        "names", nargs="+", help="problems from the valid half of minif2f"
+    )
     parser.add_argument("--tries", type=int, default=4)
     parser.add_argument(
         "--blind", action="store_true", help="retry from scratch, without lean's errors"
@@ -69,16 +80,24 @@ if __name__ == "__main__":
     # only the valid half, so we can't touch the test problems by accident
     lines = (ROOT / "data" / "minif2f.jsonl").read_text().splitlines()
     valid = {p["name"]: p for p in map(json.loads, lines) if p["split"] == "valid"}
-    statement = HEADER + valid[args.name]["statement"]
-    print(valid[args.name]["statement"])
-
-    tokenizer, model = load_model()
-    attempts = solve(tokenizer, model, args.name, statement, args.tries, args.blind)
-
+    missing = [name for name in args.names if name not in valid]
+    if missing:
+        parser.error(f"not in the valid half of minif2f: {missing}")
     mode = "blind" if args.blind else "feedback"
-    out = ROOT / "runs" / f"{args.name}_{mode}_{time.strftime('%m%d_%H%M%S')}.json"
-    out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps(attempts, indent=2, ensure_ascii=False))
-    print(
-        f"\n{'solved' if attempts[-1]['ok'] else 'not solved'} after {len(attempts)} tries, saved to {out}"
-    )
+    (ROOT / "runs").mkdir(exist_ok=True)
+
+    def run(name):
+        # with one problem we can watch it live, with more the text would get mixed up
+        live = len(args.names) == 1
+        if live:
+            print(valid[name]["statement"])
+        statement = HEADER + valid[name]["statement"]
+        attempts = solve(name, statement, args.tries, args.blind, live)
+        out = ROOT / "runs" / f"{name}_{mode}_{time.strftime('%m%d_%H%M%S')}.json"
+        out.write_text(json.dumps(attempts, indent=2, ensure_ascii=False))
+        solved = "solved" if attempts[-1]["ok"] else "not solved"
+        print(f"\n{name}: {solved} after {len(attempts)} tries, saved to {out}")
+
+    # all problems go at the same time, the server takes up to 16 at once
+    with ThreadPoolExecutor(16) as pool:
+        list(pool.map(run, args.names))

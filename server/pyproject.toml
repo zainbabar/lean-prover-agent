@@ -1,0 +1,11 @@
+# vllm needs a different torch than the rest of the project, so it gets its own environment
+[project]
+name = "prover-server"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = ["vllm==0.36.0"]
+
+[tool.uv]
+python-preference = "only-managed"
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]

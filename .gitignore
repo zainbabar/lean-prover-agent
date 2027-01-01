@@ -1,6 +1,7 @@
 .lake/
 .venv/
 __pycache__/
+.ruff_cache/
 runs/
 NOTES.md
 data/
