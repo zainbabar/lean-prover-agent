@@ -1,0 +1,22 @@
+[project]
+name = "lean-prover-agent"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "torch==2.14.1",
+    "transformers",
+    "accelerate",
+]
+
+# the gx10 needs the cuda 13 arm build, which lives on pytorch's own index
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+
+# uv's own python has the header files the speed-up code needs to compile
+[tool.uv]
+python-preference = "only-managed"
