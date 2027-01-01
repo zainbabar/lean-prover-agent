@@ -1,70 +1,121 @@
 # tests for the retry loop with a fake model, so they don't need a gpu
 # run with: uv run test_agent.py
 
+import io
+import json
 import tempfile
 from pathlib import Path
 
 import agent
+import model
 
 GOOD = "```lean4\ntheorem foo : 1 + 1 = 2 := by\n  rfl\n```"
 WRONG = "```lean4\ntheorem foo : 1 + 1 = 2 := by\n  exact wrong_number_{}\n```"
 SKETCH = "```lean4\ntheorem foo : 1 + 1 = 2 := by\n  sorry\n```\nand then"
 
 
-def play(answers, mode="full"):
-    # gives these answers one by one, and returns what the model saw each time
+def play(write, modes=("full",), tries=3, tokens=1000):
+    # write(n) gives the nth answer. returns the saved tries, and what the model saw each time
     seen = []
 
     def fake_model(server, messages, live):
         seen.append("\n".join(m["content"] for m in messages))
-        text, tokens, finished = answers[len(seen) - 1]
-        return text, 300, tokens, finished
+        text, finished = write(len(seen))
+        return text, 300, 1000, finished
 
     agent.ask_model = fake_model
+    agent.count_tokens = lambda server, messages: tokens * len(messages)
     with tempfile.TemporaryDirectory() as folder:
-        out = Path(folder) / "out.json"
         statement = "theorem foo : 1 + 1 = 2 := by"
-        attempts = agent.solve(
-            {"name": "fake"}, "foo", statement, len(answers), mode, False, out
-        )
-    return attempts, seen
+        agent.solve({"name": "gx10"}, "foo", statement, tries, modes, False, folder)
+        files = Path(folder).glob("*.json")
+        saved = {f.stem.split("_")[-1]: json.loads(f.read_text()) for f in files}
+    return saved, seen
 
 
-def wrong(i, tokens=1000):
-    return WRONG.format(i), tokens, True
+def wrong(n):
+    return WRONG.format(n), True
 
 
 def test_full_remembers_everything():
-    attempts, seen = play([wrong(1), wrong(2), (GOOD, 1000, True)])
-    assert [a["ok"] for a in attempts] == [False, False, True]
+    saved, seen = play(lambda n: (GOOD, True) if n == 3 else wrong(n))
+    assert [a["ok"] for a in saved["full"]] == [False, False, True]
     assert "wrong_number_1" in seen[2] and "wrong_number_2" in seen[2]
+    assert saved["full"][2]["saw"] == [1, 2]
 
 
 def test_latest_remembers_one():
-    _, seen = play([wrong(1), wrong(2), wrong(3)], "latest")
+    saved, seen = play(wrong, ["latest"])
     assert "wrong_number_1" not in seen[2] and "wrong_number_2" in seen[2]
+    assert saved["latest"][2]["saw"] == [2]
 
 
 def test_blind_remembers_nothing():
-    _, seen = play([wrong(1), wrong(2), wrong(3)], "blind")
+    _, seen = play(wrong, ["blind"])
     assert seen[0] == seen[1] == seen[2]
+
+
+def test_modes_share_the_same_start():
+    # full and latest send the same thing on tries 1 and 2, so those are only asked once
+    saved, seen = play(wrong, ["full", "latest"], tries=4)
+    full, latest = saved["full"], saved["latest"]
+    assert len(seen) == 6
+    assert [a["answer"] for a in full[:2]] == [a["answer"] for a in latest[:2]]
+    assert full[2]["answer"] != latest[2]["answer"]
+
+
+def test_blind_only_shares_the_first_try():
+    saved, seen = play(wrong, ["full", "latest", "blind"], tries=4)
+    assert len(seen) == 1 + 2 + 3 + 3
+    assert saved["blind"][0]["answer"] == saved["full"][0]["answer"]
+    assert saved["blind"][1]["answer"] != saved["full"][1]["answer"]
 
 
 def test_cut_off_answer():
     # the sketch has a sorry in it, but the real problem is that the answer never finished
-    attempts, seen = play([(SKETCH, 9000, False), wrong(2)])
-    assert attempts[0]["errors"] == ["ran out of room before finishing the proof"]
+    saved, seen = play(lambda n: (SKETCH, False), tries=2)
+    assert saved["full"][0]["reason"] == "no room"
     assert seen[1] == seen[0]
 
 
 def test_cut_off_after_a_good_proof():
-    attempts, _ = play([(GOOD + "\nby the way", 9000, False)])
-    assert attempts[0]["ok"]
+    saved, _ = play(lambda n: (GOOD + "\nby the way", False), tries=1)
+    assert saved["full"][0]["ok"]
 
 
 def test_oldest_try_is_dropped_when_full():
-    _, seen = play([wrong(1, 20000), wrong(2, 15000), wrong(3)])
+    # every message counts as 9000 tokens, so only one try (two messages) fits next to the problem
+    saved, seen = play(wrong, tokens=9000)
     assert "wrong_number_1" not in seen[2] and "wrong_number_2" in seen[2]
+    assert saved["full"][2]["saw"] == [2]
+
+
+def test_server_error_in_the_middle():
+    # the server can say sorry halfway through an answer, that isn't a wrong proof
+    model.send = lambda *args: io.BytesIO(b'data: {"error": {"message": "broke"}}\n\n')
+    try:
+        model.ask_model({"name": "fake"}, [])
+    except ConnectionError as error:
+        assert "broke" in str(error)
+        return
+    raise AssertionError("should have stopped")
+
+
+def test_stopped_run_is_reported():
+    def broken(n):
+        if n == 2:
+            raise ConnectionError("server died")
+        return wrong(n)
+
+    with tempfile.TemporaryDirectory() as folder:
+        agent.ask_model = lambda server, messages, live: (*wrong(1)[:1], 300, 10, True)
+        agent.count_tokens = lambda server, messages: 1
+        good = {"foo": "theorem foo : 1 + 1 = 2 := by"}
+        assert agent.run_all({"name": "gx10"}, good, 1, ["full"], folder)
+        agent.ask_model = lambda *args: broken(2)
+        assert not agent.run_all({"name": "gx10"}, good, 1, ["full"], folder)
+        results = json.loads((Path(folder) / "results.json").read_text())
+        assert results["foo"]["full"].startswith("stopped")
 
 
 if __name__ == "__main__":

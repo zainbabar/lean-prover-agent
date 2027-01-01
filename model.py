@@ -9,6 +9,7 @@ from pathlib import Path
 from prover import HEADER, check
 
 MODEL = "Goedel-LM/Goedel-Prover-V2-8B"
+SAMPLING = {"temperature": 1.0, "top_p": 0.95}
 MODAL_PASSWORD = Path.home() / ".config" / "lean-prover" / "modal_token.json"
 
 # the exact wording goedel was trained on, so don't reword it
@@ -32,6 +33,8 @@ def connect(name):
     # modal: a rented h100, turns itself on and off. see server/modal_server.py
     if name == "gx10":
         return {"name": name, "url": "http://127.0.0.1:8017", "headers": {}}
+    if name != "modal":
+        sys.exit(f"there's no server called {name}, pick gx10 or modal")
     import modal  # only needed here, and slow to load
 
     url = modal.Server.from_name("lean-prover", "Server").get_url()
@@ -69,14 +72,20 @@ def wake_up(server):
         sys.exit("can't reach the model. is server/start.sh running?")
 
 
+def count_tokens(server, messages):
+    # how much of the window this chat takes up, counted by the server itself
+    body = {"model": MODEL, "messages": messages, "add_generation_prompt": True}
+    with send(server, "/tokenize", body) as response:
+        return json.load(response)["count"]
+
+
 def ask_model(server, messages, live=False):
     # messages is the chat so far, a list of {"role": "user" or "assistant", "content": text}.
     # there's no max_tokens, so an answer can use all the room that's left in the window
     body = {
         "model": MODEL,
         "messages": messages,
-        "temperature": 1.0,
-        "top_p": 0.95,
+        **SAMPLING,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -89,6 +98,8 @@ def ask_model(server, messages, live=False):
             if not line.startswith(b"data: {"):
                 continue
             piece = json.loads(line[6:])
+            if "error" in piece:
+                raise ConnectionError(f"the server broke: {piece['error']}")
             if piece["choices"]:
                 text = piece["choices"][0]["delta"].get("content") or ""
                 answer += text
@@ -107,7 +118,7 @@ def get_proof(name, answer):
     # the model often sketches first, so the real proof is in the last code block.
     # we take the lemmas above the theorem and the proof after ":= by", but never the
     # theorem itself, so the model can't change the question
-    blocks = re.findall(r"```lean4?\n(.*?)```", answer, re.DOTALL)
+    blocks = re.findall(r"```lean4?[ \t]*\r?\n(.*?)```", answer, re.DOTALL)
     if not blocks:
         return None
     # the name has to end there, so a helper called foo_aux isn't mistaken for foo

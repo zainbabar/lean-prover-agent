@@ -1,21 +1,33 @@
 import argparse
 import json
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
 
-from model import ask_model, connect, first_message, get_proof, wake_up
-from prover import HEADER, check
+from model import (
+    MODEL,
+    SAMPLING,
+    ask_model,
+    connect,
+    count_tokens,
+    first_message,
+    get_proof,
+    wake_up,
+)
+from prover import HEADER, CheckerError, check, fail
 
 ROOT = Path(__file__).parent
 
 # the machine is shared, so only run a few copies of lean at a time
 LEAN_SLOTS = threading.Semaphore(4)
 
-# how many problems to work on at once. the h100 has much more memory for them
+# how many answers the model writes at once. the h100 has much more memory for them
 AT_ONCE = {"gx10": 16, "modal": 32}
+MODEL_SLOTS = {name: threading.Semaphore(n) for name, n in AT_ONCE.items()}
 
 # the most tokens the model can handle at once, with the problem, the history and its answer
 WINDOW = 40960
@@ -28,85 +40,137 @@ RETRY = """The proof (Round {}) is not correct. Following is the compilation err
 Before producing the Lean 4 code to formally prove the given theorem, provide a detailed analysis of the error message."""
 
 
-def solve(server, name, statement, tries, mode, live, out):
+def save(path, data):
+    # write next to it and then swap, so a crash halfway can't ruin the old file
+    new = Path(f"{path}.new")
+    new.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    new.replace(path)
+
+
+def build_messages(server, first, tries, mode):
+    # what the model gets to see, and which of its earlier tries are in there.
+    # full: every failed answer and what lean said about it. latest: only the last one.
+    # blind: nothing, so every try starts from scratch
+    seen = []
+    for number, attempt in enumerate(tries, start=1):
+        if attempt["reason"] == "no room":
+            # it needs more room, so forget everything and start over
+            seen = []
+        else:
+            seen.append(number)
+    if mode == "blind":
+        seen = []
+    if mode == "latest":
+        seen = seen[-1:]
+
+    while True:
+        messages = [first]
+        for number in seen:
+            attempt = tries[number - 1]
+            feedback = RETRY.format(number - 1, attempt["feedback"])
+            messages.append({"role": "assistant", "content": attempt["answer"]})
+            messages.append({"role": "user", "content": feedback})
+        # keep a quarter of the window free for the answer, like goedel does
+        if not seen or count_tokens(server, messages) <= WINDOW * 3 / 4:
+            return messages, seen
+        seen = seen[1:]
+
+
+def one_try(server, name, statement, messages, live):
+    with MODEL_SLOTS[server["name"]]:
+        answer, prompt_tokens, new_tokens, finished = ask_model(server, messages, live)
+    found = get_proof(name, answer)
+    helpers, proof = found or ("", None)
+    if found is None:
+        result = fail("no proof", ["no complete Lean proof found in the answer"])
+    else:
+        with LEAN_SLOTS:
+            result = check(name, statement, proof, helpers)
+    if not finished and not result["ok"]:
+        # all we have is a sketch, so what lean says about it doesn't mean much
+        result = fail("no room", ["ran out of room before finishing the proof"])
+    return {
+        "answer": answer,
+        "helpers": helpers,
+        "proof": proof,
+        "prompt_tokens": prompt_tokens,
+        "new_tokens": new_tokens,
+        "room": WINDOW - prompt_tokens,
+        **result,
+    }
+
+
+def solve(server, name, statement, tries, modes, live, folder):
     first = first_message(HEADER + statement)
-    history = []  # the failed tries that the model gets to see
-    attempts = []
+    attempts = {mode: [] for mode in modes}
 
     for i in range(tries):
-        if live:
-            print(f"\n===== try {i + 1} of {tries}: the model is writing =====\n")
-        messages = [first]
-        for old in history:
-            messages += old["messages"]
-        answer, prompt_tokens, new_tokens, finished = ask_model(server, messages, live)
-        if i == 0:
-            first_tokens = prompt_tokens
-
-        found = get_proof(name, answer)
-        helpers, proof = found or ("", None)
-        if found is None:
-            error = "no complete Lean proof found in the answer"
-            result = {"ok": False, "errors": [error], "feedback": error}
-        else:
-            with LEAN_SLOTS:
-                result = check(name, statement, proof, helpers)
-        if not finished and not result["ok"]:
-            # all we have is a sketch, so what lean says about it doesn't mean much
-            error = "ran out of room before finishing the proof"
-            result = {"ok": False, "errors": [error], "feedback": error}
-        attempts.append(
-            {
-                "server": server["name"],
-                "answer": answer,
-                "helpers": helpers,
-                "proof": proof,
-                "prompt_tokens": prompt_tokens,
-                "new_tokens": new_tokens,
-                "room": WINDOW - prompt_tokens,
-                "finished": finished,
-                **result,
-            }
-        )
-
-        # save after every try, so a crash doesn't lose the earlier ones
-        out.write_text(json.dumps(attempts, indent=2, ensure_ascii=False))
-
-        passed = "PASSED" if result["ok"] else "FAILED"
-        print(f"\n===== {name}, try {i + 1}: {passed} ({new_tokens} tokens) =====")
-        if result["ok"]:
+        # when two modes are about to send the exact same thing, ask once and give both the same
+        # answer. full and latest only differ from try 3 on, so a lucky start helps them equally
+        groups = {}
+        for mode in modes:
+            if attempts[mode] and attempts[mode][-1]["ok"]:
+                continue
+            messages, seen = build_messages(server, first, attempts[mode], mode)
+            group = groups.setdefault(json.dumps(messages), (messages, seen, []))
+            group[2].append(mode)
+        if not groups:
             break
         if live:
-            print("\n\n".join(result["errors"]))
+            print(f"\n===== try {i + 1} of {tries}: the model is writing =====\n")
 
-        # full: the model sees every failed answer and what lean said about it.
-        # latest: only the last one. blind: nothing, so every try starts from scratch
-        if mode == "blind":
-            continue
-        if not finished:
-            # it needs more room, so clear everything and start over
-            history = []
-            continue
-        if mode == "latest":
-            history = []
-        history.append(
-            {
-                "messages": [
-                    {"role": "assistant", "content": answer},
-                    {"role": "user", "content": RETRY.format(i, result["feedback"])},
-                ],
-                # lean's errors are about 3 letters per token
-                "tokens": new_tokens + len(result["feedback"]) // 3,
-            }
-        )
-        # keep a quarter of the window free for the next answer, like goedel does
-        while (
-            history
-            and first_tokens + sum(x["tokens"] for x in history) > WINDOW * 3 / 4
-        ):
-            history.pop(0)
+        def work(group):
+            messages, seen, sharing = group
+            attempt = one_try(server, name, statement, messages, live)
+            attempt = {"modes": sharing, "saw": seen, **attempt}
+            # save after every try, so a crash doesn't lose the earlier ones
+            for mode in sharing:
+                attempts[mode].append(attempt)
+                save(f"{folder}/{name}_{mode}.json", attempts[mode])
+            number = len(attempts[sharing[0]])
+            print(
+                f"\n===== {name}, {' + '.join(sharing)}, try {number}: "
+                f"{attempt['reason']} ({attempt['new_tokens']} tokens) ====="
+            )
+            if live and not attempt["ok"]:
+                print("\n\n".join(attempt["errors"]))
+
+        with ThreadPoolExecutor(len(groups)) as pool:
+            list(pool.map(work, groups.values()))
 
     return attempts
+
+
+def run_all(server, problems, tries, modes, folder):
+    # problems is {name: statement}. returns True if nothing broke along the way
+    results = {}
+
+    def run(name):
+        # with one problem we can watch it live, with more the text would get mixed up
+        live = len(problems) == 1 and len(modes) == 1
+        try:
+            attempts = solve(server, name, problems[name], tries, modes, live, folder)
+        except (OSError, HTTPException, ValueError, CheckerError) as error:
+            # something on our side broke. that isn't a wrong proof, so don't count it as one
+            results[name] = {mode: f"stopped: {error}" for mode in modes}
+        else:
+            results[name] = {
+                mode: f"solved on try {len(done)}" if done[-1]["ok"] else "not solved"
+                for mode, done in attempts.items()
+            }
+        save(f"{folder}/results.json", results)
+
+    with ThreadPoolExecutor(AT_ONCE[server["name"]]) as pool:
+        list(pool.map(run, problems))
+
+    print(f"\n===== done, everything is in {folder} =====")
+    for name in problems:
+        for mode, result in results[name].items():
+            print(f"{name}, {mode}: {result}")
+    stopped = [name for name in problems if "stopped" in str(results[name])]
+    if stopped:
+        print(f"\n{len(stopped)} problems stopped early, so this run isn't complete")
+    return not stopped
 
 
 if __name__ == "__main__":
@@ -117,9 +181,11 @@ if __name__ == "__main__":
     parser.add_argument("--tries", type=int, default=4)
     parser.add_argument(
         "--mode",
+        nargs="+",
         choices=["full", "latest", "blind"],
-        default="full",
-        help="what a retry sees: every failed try, only the latest one, or nothing",
+        default=["full"],
+        help="what a retry sees: every failed try, only the latest one, or nothing. "
+        "give more than one to compare them",
     )
     parser.add_argument(
         "--server",
@@ -128,6 +194,9 @@ if __name__ == "__main__":
         help="where the model runs: here, or on a rented gpu that costs money",
     )
     args = parser.parse_args()
+    if args.tries < 1:
+        parser.error("--tries has to be at least 1")
+    modes = list(dict.fromkeys(args.mode))
 
     # only the valid half, so we can't touch the test problems by accident
     lines = (ROOT / "data" / "minif2f.jsonl").read_text().splitlines()
@@ -135,27 +204,27 @@ if __name__ == "__main__":
     missing = [name for name in args.names if name not in valid]
     if missing:
         parser.error(f"not in the valid half of minif2f: {missing}")
-    (ROOT / "runs").mkdir(exist_ok=True)
+    problems = {name: valid[name]["statement"] for name in args.names}
+    if len(problems) == 1:
+        print(*problems.values())
 
     server = connect(args.server)
     wake_up(server)
 
-    def run(name):
-        # with one problem we can watch it live, with more the text would get mixed up
-        live = len(args.names) == 1
-        if live:
-            print(valid[name]["statement"])
-        out = ROOT / "runs" / f"{name}_{args.mode}_{time.strftime('%m%d_%H%M%S')}.json"
-        try:
-            attempts = solve(
-                server, name, valid[name]["statement"], args.tries, args.mode, live, out
-            )
-        except (OSError, HTTPException) as error:
-            # one broken request shouldn't stop the other problems
-            print(f"\n{name}: stopped early, {error}")
-            return
-        solved = "solved" if attempts[-1]["ok"] else "not solved"
-        print(f"\n{name}: {solved} after {len(attempts)} tries, saved to {out}")
-
-    with ThreadPoolExecutor(AT_ONCE[args.server]) as pool:
-        list(pool.map(run, args.names))
+    folder = ROOT / "runs" / time.strftime("%m%d_%H%M%S")
+    folder.mkdir(parents=True)
+    commit = ["git", "describe", "--always", "--dirty"]
+    settings = {
+        "problems": list(problems),
+        "modes": modes,
+        "tries": args.tries,
+        "server": args.server,
+        "model": MODEL,
+        "sampling": SAMPLING,
+        "code": subprocess.run(
+            commit, cwd=ROOT, capture_output=True, text=True, check=False
+        ).stdout.strip(),
+    }
+    save(folder / "settings.json", settings)
+    if not run_all(server, problems, args.tries, modes, folder):
+        sys.exit(1)

@@ -8,6 +8,7 @@ cd "$(dirname "$0")"
 # vllm's default attention code crashes on the gx10 (the driver won't take it), triton's works
 # 40960 is the most the model can read, enough for 3 failed answers, lean's errors and a new answer
 uv run vllm serve Goedel-LM/Goedel-Prover-V2-8B \
+    --revision dfd02e6271a58375dfbf3ece0175277cf6b6a89a \
     --host 127.0.0.1 \
     --port 8017 \
     --dtype bfloat16 \

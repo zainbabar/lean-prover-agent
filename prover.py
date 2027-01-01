@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -21,23 +22,31 @@ open BigOperators Real Nat Topology Rat
 """
 
 
-def lean_env():
-    # ask lake where mathlib lives, so we can call lean directly
-    env = os.environ.copy()
-    env["PATH"] = f"{ELAN_BIN}:{env['PATH']}"
+def ask_lake(*args):
+    # ask lake where lean and mathlib live, so we can call lean directly
+    env = {**os.environ, "PATH": f"{ELAN_BIN}:{os.environ['PATH']}"}
+    command = ["lake", "env", *args]
     out = subprocess.run(
-        ["lake", "env", "printenv", "LEAN_PATH"],
-        cwd=LEAN_DIR,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
+        command, cwd=LEAN_DIR, env=env, capture_output=True, text=True, check=True
     )
-    env["LEAN_PATH"] = out.stdout.strip()
-    return env
+    return out.stdout.strip()
 
 
-ENV = lean_env()
+LEAN_PATH = ask_lake("printenv", "LEAN_PATH")
+TOOLCHAIN = ask_lake("lean", "--print-prefix")
+
+# a proof can run code while it compiles, so lean runs in a box (bubblewrap). it has no internet,
+# and sees none of our files except lean and mathlib, which it can't change
+BOX = f"""bwrap --unshare-all --die-with-parent --clearenv
+    --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64
+    --proc /proc --dev /dev --tmpfs /tmp
+    --ro-bind {TOOLCHAIN} {TOOLCHAIN} --ro-bind {LEAN_DIR} {LEAN_DIR}
+    --setenv PATH {TOOLCHAIN}/bin:/usr/bin --setenv LEAN_PATH {LEAN_PATH} --chdir {LEAN_DIR}""".split()
+
+
+class CheckerError(Exception):
+    # something on our side broke, so we can't say if the proof is right or wrong
+    pass
 
 
 def shorten(text):
@@ -73,20 +82,25 @@ def show_error(code, message):
     )
 
 
-def fail(errors, feedback=None):
+def fail(reason, errors, feedback=None):
     # errors are short and for us to read, feedback is the longer version the model gets
     feedback = feedback or errors
     numbered = [f"Error {i}:\n\n{text}" for i, text in enumerate(feedback[:8], start=1)]
-    return {"ok": False, "errors": errors, "feedback": "\n\n".join(numbered)}
+    return {
+        "ok": False,
+        "reason": reason,
+        "errors": errors,
+        "feedback": "\n\n".join(numbered),
+    }
 
 
-def run_lean(args, code="", timeout=60):
+def run_lean(args, code="", timeout=60, folder=None, mount="--ro-bind"):
+    # folder is the only thing of ours lean can see, and with --bind it can also write there.
     # 8 GB of memory at most, the machine is shared
+    extra = [mount, folder, folder] if folder else []
     return subprocess.run(
-        ["lean", "--memory=8192", *args],
+        [*BOX, *extra, f"{TOOLCHAIN}/bin/lean", "--memory=8192", *args],
         input=code,
-        cwd=LEAN_DIR,
-        env=ENV,
         capture_output=True,
         text=True,
         check=False,  # lean exits with 1 on a bad proof, we handle that ourselves
@@ -94,44 +108,69 @@ def run_lean(args, code="", timeout=60):
     )
 
 
+def judge(name, statement, proof_file, timeout):
+    # the model's code could have changed what the theorem means, or even how lean behaves. so we
+    # compile a clean copy of the theorem without any of it, and a separate lean compares the two
+    # and checks the proof again. see lean/Judge.lean
+    with tempfile.TemporaryDirectory() as folder:
+        goal_file = f"{folder}/goal.olean"
+        clean = f"{HEADER}{statement}\n  sorry\n"
+        args = ["--stdin", "-o", goal_file]
+        try:
+            goal = run_lean(args, clean, 60, folder, "--bind")
+        except subprocess.TimeoutExpired:
+            raise CheckerError("the theorem itself took too long to load") from None
+        if goal.returncode != 0:
+            raise CheckerError(f"the theorem itself doesn't load. {goal.stdout}")
+        # the judge only gets to read, so put both files in one place
+        shutil.copy(proof_file, f"{folder}/proof.olean")
+        args = ["--run", "Judge.lean", goal_file, f"{folder}/proof.olean", name]
+        out = run_lean(args, "", timeout, folder)
+    if out.returncode != 0 or not out.stdout:
+        raise CheckerError(f"the judge crashed. {shorten(out.stderr.strip())}")
+    return out.stdout.strip()
+
+
 def check(name, statement, proof, helpers="", timeout=60):
     # statement is the theorem up to and including ":= by", proof is the tactics after it,
     # helpers are any lemmas the model wrote above it
     code = f"{HEADER}{helpers}\n\n{statement}\n{proof}\n"
     with tempfile.TemporaryDirectory() as folder:
-        goal_file, proof_file = f"{folder}/goal.olean", f"{folder}/proof.olean"
+        proof_file = f"{folder}/proof.olean"
+        args = ["--stdin", "--json", "-o", proof_file]
         try:
-            # 1. does the proof compile?
-            out = run_lean(["--stdin", "--json", "-o", proof_file], code, timeout)
+            out = run_lean(args, code, timeout, folder, "--bind")
             # lean prints one json message per line
             lines = [x for x in out.stdout.splitlines() if x.startswith("{")]
             errors = [m for m in map(json.loads, lines) if m["severity"] == "error"]
             if errors:
                 return fail(
+                    "lean error",
                     [f"line {m['pos']['line']}: {m['data']}" for m in errors],
                     [show_error(code, m) for m in errors],
                 )
+            if "excessive memory" in out.stderr:
+                return fail("out of memory", ["the proof used too much memory"])
             if out.returncode != 0:
-                return fail([f"lean crashed. {shorten(out.stderr.strip())}"])
-
-            # 2. the model's code could have changed what the theorem means, or even how lean
-            # behaves. so we compile a clean copy of the theorem without any of it, and a separate
-            # lean compares the two and checks the proof again. see lean/Judge.lean
-            clean = f"{HEADER}{statement}\n  sorry\n"
-            run_lean(["--stdin", "-o", goal_file], clean, timeout)
-            judge = run_lean(
-                ["--run", "Judge.lean", goal_file, proof_file, name], "", timeout
-            )
+                raise CheckerError(f"lean crashed. {shorten(out.stderr.strip())}")
+            verdict = judge(name, statement, proof_file, timeout)
         except subprocess.TimeoutExpired:
-            return fail([f"timed out after {timeout}s"])
+            return fail("timed out", [f"timed out after {timeout}s"])
 
-    verdict = judge.stdout.split()
-    if verdict in (["missing"], ["changed"]):
-        return fail(["the code around the theorem cut it off or changed what it says"])
-    if judge.returncode != 0 or verdict[:1] != ["axioms"]:
-        return fail([f"the final check failed. {shorten(judge.stderr.strip())}"])
-    bad = sorted(set(verdict[1:]) - ALLOWED_AXIOMS)
+    # only a full "axioms ..." line with nothing bad in it counts as a pass
+    if verdict == "rejected":
+        return fail("cheated", ["lean's core rejected the proof"])
+    if verdict in ("missing", "changed"):
+        return fail(
+            "cheated",
+            ["the code around the theorem cut it off or changed what it says"],
+        )
+    if verdict.split()[0] != "axioms":
+        raise CheckerError(f"the judge said something strange: {shorten(verdict)}")
+    bad = sorted(set(verdict.split()[1:]) - ALLOWED_AXIOMS)
     if bad:
-        return fail([f"proof uses axioms that aren't allowed: {', '.join(bad)}"])
+        return fail(
+            "cheated", [f"proof uses axioms that aren't allowed: {', '.join(bad)}"]
+        )
 
-    return {"ok": True, "errors": [], "feedback": ""}
+    return {"ok": True, "reason": "passed", "errors": [], "feedback": ""}

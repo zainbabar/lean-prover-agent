@@ -8,14 +8,14 @@ I run everything locally on an ASUS Ascent GX10 with [Goedel-Prover-V2 8B](https
 
 1. `server/start.sh` loads the model once with vLLM and keeps it running. It can write 16 proofs at the same time.
 2. `model.py` asks the model for a proof.
-3. `prover.py` attaches the proof to the original theorem and compiles it. A second copy of Lean then checks the result, so a proof can't cheat by changing the theorem or Lean itself.
+3. `prover.py` attaches the proof to the original theorem and compiles it in a sandbox. A second copy of Lean then compares the theorem with the original and checks the proof again. It only passes if the theorem is still the same, nothing was skipped, and it uses no extra axioms.
 4. `agent.py` sends the failed proofs and their errors back, with the broken spots marked, until a proof passes or it runs out of tries.
 
-By default a retry sees every earlier failure. `--mode latest` shows it only the last one, and `--mode blind` starts from scratch. Comparing them shows whether the errors help or whether extra attempts do all the work.
+By default a retry sees every earlier failure, and the oldest ones are dropped when they take up too much room. `--mode latest` shows it only the last one, and `--mode blind` starts from scratch. Comparing them shows whether the errors help or whether extra attempts do all the work. `--mode full latest` runs both, and they share every try where the model would see the same thing.
 
 ## Quick start
 
-You need an NVIDIA GPU with about 35 GB of free memory, [uv](https://docs.astral.sh/uv/) and [elan](https://github.com/leanprover/elan). The server's lock file is for ARM Linux like the GX10, and its first start downloads the 16 GB model.
+You need an NVIDIA GPU with about 35 GB of free memory, [uv](https://docs.astral.sh/uv/), [elan](https://github.com/leanprover/elan) and bubblewrap (`apt install bubblewrap`), so Linux only. The server's lock file is for ARM Linux like the GX10, and its first start downloads the 16 GB model.
 
 ```bash
 git clone https://github.com/zainbabar/lean-prover-agent.git

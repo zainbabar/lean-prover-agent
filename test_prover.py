@@ -1,7 +1,10 @@
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+import prover
 from model import get_proof
-from prover import check
+from prover import LEAN_DIR, check
 
 SQUARES = "theorem foo (a b : ℝ) : 2 * a * b ≤ a ^ 2 + b ^ 2 := by"
 FALSE = "theorem foo : (1 : ℕ) = 2 := by"
@@ -140,7 +143,48 @@ run_cmd modifyEnv fun env => addAux env (.thmInfo {
 """
     result = check("foo", FALSE, "  exact cheat", helpers)
     # it compiles, so only the judge can catch it
-    assert "the final check failed" in result["errors"][0]
+    assert "lean's core rejected the proof" in result["errors"][0]
+
+
+def test_unsafe_twin():
+    # lean skips unsafe code when it checks a proof again, so a fake foo marked unsafe looked clean
+    fake = "unsafe def foo : (1 : ℕ) = 2 := sorry"
+    for helpers, proof in [
+        (f"{fake}\n\nnamespace Bar", "  sorry"),
+        ("namespace Bar", f"  sorry\n\nend Bar\n\n{fake}"),
+    ]:
+        assert not check("foo", FALSE, proof, helpers)["ok"]
+
+
+def test_lean_is_locked_in():
+    # the model's code can't write outside its own folder, read our files or go online
+    with tempfile.TemporaryDirectory(dir=LEAN_DIR.parent / "runs") as folder:
+        target = Path(folder) / "file.txt"
+        check("foo", EASY, "  rfl", f'#eval IO.FS.writeFile "{target}" "hi"')
+        assert not target.exists()
+        target.write_text("secret")
+        result = check("foo", EASY, "  rfl", f'#eval IO.FS.readFile "{target}"')
+        assert "no such file" in result["errors"][0]
+    online = (
+        '#eval IO.Process.run { cmd := "curl", args := #["-sS", "https://1.1.1.1"] }'
+    )
+    assert "curl" in str(check("foo", EASY, "  rfl", online)["errors"])
+
+
+def test_reasons():
+    assert check("foo", EASY, "  rfl")["reason"] == "passed"
+    assert check("foo", SQUARES, "  linarith")["reason"] == "lean error"
+    assert check("foo", FALSE, "  sorry")["reason"] == "cheated"
+    assert check("foo", EASY, "  rfl", timeout=0.5)["reason"] == "timed out"
+
+
+def test_broken_checker_is_not_a_failed_proof():
+    # this theorem doesn't make sense, so the clean copy can't compile. that's on us
+    try:
+        prover.judge("foo", "theorem foo : nonsense := by", "/nowhere", 60)
+    except prover.CheckerError:
+        return
+    raise AssertionError("should have stopped")
 
 
 def test_helper_name_starts_the_same():
@@ -183,7 +227,7 @@ def test_long_error_is_shortened():
 def test_memory_limit():
     # a list with 400 million numbers needs about 10 GB
     result = check("foo", EASY, "  rfl", "#eval (List.range 400000000).length")
-    assert "excessive memory" in result["errors"][0]
+    assert result["reason"] == "out of memory"
 
 
 def test_timeout():
