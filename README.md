@@ -8,7 +8,7 @@ I run everything locally on an ASUS Ascent GX10 with [Goedel-Prover-V2 8B](https
 
 1. `server/start.sh` loads the model once with vLLM and keeps it running. It can write 16 proofs at the same time.
 2. `model.py` asks the model for a proof.
-3. `prover.py` attaches the proof to the original theorem and runs Lean. It rejects `sorry`, extra axioms and anything that times out.
+3. `prover.py` attaches the proof to the original theorem and runs Lean. It rejects `sorry`, extra axioms, timeouts and anything that changes the theorem.
 4. `agent.py` sends the failed proofs and their errors back, with the broken spots marked, until a proof passes or it runs out of tries.
 
 By default a retry sees every earlier failure. `--mode latest` shows it only the last one, and `--mode blind` starts from scratch. Comparing them shows whether the errors help or whether extra attempts do all the work.

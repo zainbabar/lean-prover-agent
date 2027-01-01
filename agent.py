@@ -3,6 +3,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
 
 from model import ask_model, first_message, get_proof
@@ -21,8 +22,8 @@ RETRY = """The proof (Round {}) is not correct. Following is the compilation err
 Before producing the Lean 4 code to formally prove the given theorem, provide a detailed analysis of the error message."""
 
 
-def solve(name, statement, tries, mode, live):
-    messages = [first_message(statement)]
+def solve(name, statement, tries, mode, live, out):
+    messages = [first_message(HEADER + statement)]
     attempts = []
 
     for i in range(tries):
@@ -30,22 +31,27 @@ def solve(name, statement, tries, mode, live):
             print(f"\n===== try {i + 1} of {tries}: the model is writing =====\n")
         answer, prompt_tokens, new_tokens = ask_model(messages, live)
 
-        proof = get_proof(name, answer)
-        if proof is None:
+        found = get_proof(name, answer)
+        helpers, proof = found or ("", None)
+        if found is None:
             error = "no complete Lean proof found in the answer"
             result = {"ok": False, "errors": [error], "feedback": error}
         else:
             with LEAN_SLOTS:
-                result = check(name, statement, proof)
+                result = check(name, statement, proof, helpers)
         attempts.append(
             {
                 "answer": answer,
+                "helpers": helpers,
                 "proof": proof,
                 "prompt_tokens": prompt_tokens,
                 "new_tokens": new_tokens,
                 **result,
             }
         )
+
+        # save after every try, so a crash doesn't lose the earlier ones
+        out.write_text(json.dumps(attempts, indent=2, ensure_ascii=False))
 
         passed = "PASSED" if result["ok"] else "FAILED"
         print(f"\n===== {name}, try {i + 1}: {passed} ({new_tokens} tokens) =====")
@@ -98,10 +104,15 @@ if __name__ == "__main__":
         live = len(args.names) == 1
         if live:
             print(valid[name]["statement"])
-        statement = HEADER + valid[name]["statement"]
-        attempts = solve(name, statement, args.tries, args.mode, live)
         out = ROOT / "runs" / f"{name}_{args.mode}_{time.strftime('%m%d_%H%M%S')}.json"
-        out.write_text(json.dumps(attempts, indent=2, ensure_ascii=False))
+        try:
+            attempts = solve(
+                name, valid[name]["statement"], args.tries, args.mode, live, out
+            )
+        except (OSError, HTTPException) as error:
+            # one broken request shouldn't stop the other problems
+            print(f"\n{name}: stopped early, {error}")
+            return
         solved = "solved" if attempts[-1]["ok"] else "not solved"
         print(f"\n{name}: {solved} after {len(attempts)} tries, saved to {out}")
 

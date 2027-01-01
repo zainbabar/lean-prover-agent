@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -8,6 +9,12 @@ ELAN_BIN = Path.home() / ".elan" / "bin"
 
 # the axioms normal mathlib proofs use. anything else (like sorryAx) means the proof is faked
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+
+# these can change what lean itself does, including our own check at the end
+BANNED = re.compile(
+    r"\b(macro|macro_rules|elab|elab_rules|syntax|notation|infix|infixl|infixr|prefix|postfix"
+    r"|run_cmd|run_tac|initialize|builtin_initialize|import)\b|#eval|debug\."
+)
 
 # goes above every theorem. same as goedel's, except they let lean try forever (0)
 HEADER = """import Mathlib
@@ -71,11 +78,31 @@ def fail(errors, feedback=None):
     return {"ok": False, "errors": errors, "feedback": "\n\n".join(numbered)}
 
 
-def check(name, statement, proof, timeout=60):
-    # statement is everything up to and including ":= by", proof is the tactics after it.
-    # we join them ourselves so the model can't change the theorem
-    code = f"{statement}\n{proof}\n\n#print axioms {name}\n"
-    last_line = code.count("\n")
+def strip_comments(code):
+    return re.sub(r"/-.*?-/|--[^\n]*", "", code, flags=re.DOTALL)
+
+
+def check(name, statement, proof, helpers="", timeout=60):
+    # statement is the theorem up to and including ":= by", proof is the tactics after it,
+    # helpers are any lemmas the model wrote above it
+    written = helpers + "\n" + proof
+    # a comment inside quotes isn't really a comment, so then we search everything
+    searched = written if '"' in written or "«" in written else strip_comments(written)
+    banned = BANNED.search(searched)
+    if banned:
+        return fail([f"`{banned.group()}` isn't allowed in a proof"])
+
+    # the model's code could change what the theorem means. so we put a clean copy above it,
+    # and at the bottom lean has to agree that the proved theorem says the same thing.
+    # _root_ makes sure we mean our own theorem and not another one with the same short name
+    original = statement.replace(f"theorem {name}", "theorem original_goal", 1)
+    top = f"{HEADER}{original}\n  sorry\n\n\n\n\n{helpers}\n\n{statement}\n{proof}\n\n"
+    code = (
+        f"{top}theorem _root_.same_goal : type_of% @_root_.original_goal := @_root_.{name}\n"
+        "#print axioms _root_.same_goal\n"
+    )
+    our_line = top.count("\n") + 1
+    last_line = our_line + 1
 
     try:
         out = subprocess.run(
@@ -96,6 +123,8 @@ def check(name, statement, proof, timeout=60):
         json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")
     ]
     errors = [m for m in messages if m["severity"] == "error"]
+    if errors and all(m["pos"]["line"] >= our_line for m in errors):
+        return fail(["the code around the theorem cut it off or changed what it says"])
     if errors:
         return fail(
             [f"line {m['pos']['line']}: {m['data']}" for m in errors],
@@ -107,7 +136,7 @@ def check(name, statement, proof, timeout=60):
     if out.returncode != 0 or not report:
         return fail([f"lean gave no axiom report. {out.stderr.strip()}"])
 
-    # looks like: 'foo' depends on axioms: [propext, Quot.sound]
+    # looks like: 'same_goal' depends on axioms: [propext, Quot.sound]
     axioms = set()
     if "depends on axioms:" in report[0]:
         axioms = set(report[0].split("[")[1].split("]")[0].replace(",", " ").split())

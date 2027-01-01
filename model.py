@@ -2,7 +2,7 @@ import json
 import re
 import urllib.request
 
-from prover import HEADER, check
+from prover import HEADER, check, strip_comments
 
 MODEL = "Goedel-LM/Goedel-Prover-V2-8B"
 SERVER = "http://127.0.0.1:8017/v1/chat/completions"
@@ -38,7 +38,9 @@ def ask_model(messages, live=False):
         SERVER, json.dumps(body).encode(), {"Content-Type": "application/json"}
     )
     answer = ""
-    with urllib.request.urlopen(request) as response:
+    usage = None
+    # give up if the server goes quiet for 5 minutes
+    with urllib.request.urlopen(request, timeout=300) as response:
         # the answer comes in small pieces, one "data: {...}" line each
         for line in response:
             if not line.startswith(b"data: {"):
@@ -50,32 +52,41 @@ def ask_model(messages, live=False):
                 if live:
                     print(text, end="", flush=True)
             # the last piece has the token counts
-            usage = piece.get("usage") or {}
+            usage = piece.get("usage")
+    if usage is None:
+        raise ConnectionError("the server stopped in the middle of an answer")
     return answer, usage["prompt_tokens"], usage["completion_tokens"]
 
 
 def get_proof(name, answer):
     # the model often sketches first, so the real proof is in the last code block.
-    # we only keep what comes after ":= by"
+    # we take the lemmas above the theorem and the proof after ":= by", but never the
+    # theorem itself, so the model can't change the question
     blocks = re.findall(r"```lean4?\n(.*?)```", answer, re.DOTALL)
     if not blocks or f"theorem {name}" not in blocks[-1]:
         return None
-    theorem = blocks[-1].split(f"theorem {name}", 1)[1]
+    above, theorem = blocks[-1].split(f"theorem {name}", 1)
     if ":= by" not in theorem:
         return None
-    return theorem.split(":= by", 1)[1]
+    # our own header already has the imports and options
+    lines = strip_comments(above).split("\n")
+    helpers = "\n".join(
+        x for x in lines if not x.startswith(("import ", "set_option "))
+    )
+    return helpers.strip(), theorem.split(":= by", 1)[1]
 
 
 if __name__ == "__main__":
     name = "two_ab"
-    statement = HEADER + "theorem two_ab (a b : ℝ) : 2 * a * b ≤ a ^ 2 + b ^ 2 := by"
+    statement = "theorem two_ab (a b : ℝ) : 2 * a * b ≤ a ^ 2 + b ^ 2 := by"
 
     print("\n--- the model is writing ---\n")
-    answer, _, _ = ask_model([first_message(statement)], live=True)
+    answer, _, _ = ask_model([first_message(HEADER + statement)], live=True)
 
     print("\n--- checking with lean ---\n")
-    proof = get_proof(name, answer)
-    if proof is None:
+    found = get_proof(name, answer)
+    if found is None:
         print("no proof found in the answer")
     else:
-        print(check(name, statement, proof))
+        helpers, proof = found
+        print(check(name, statement, proof, helpers))
