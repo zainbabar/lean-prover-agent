@@ -2,7 +2,9 @@
 
 Give it a theorem in Lean 4 and it tries to prove it. A language model writes the proof, Lean checks it, and if the proof fails, Lean's errors go back to the model for another try.
 
-I run everything locally on an ASUS Ascent GX10 with [Goedel-Prover-V2 8B](https://huggingface.co/Goedel-LM/Goedel-Prover-V2-8B), and I'm testing it on miniF2F, a set of 488 competition-style problems. I haven't run the full benchmark yet.
+The question I want to answer: do Lean's errors really help the model, or do the extra tries do all the work?
+
+The model is [Goedel-Prover-V2 8B](https://huggingface.co/Goedel-LM/Goedel-Prover-V2-8B), running on an ASUS Ascent GX10 or a rented H100. I'm testing it on miniF2F, a set of 488 competition-style problems. I've done a small trial run, and the full benchmark is next.
 
 ## How it works
 
@@ -11,7 +13,15 @@ I run everything locally on an ASUS Ascent GX10 with [Goedel-Prover-V2 8B](https
 3. `prover.py` attaches the proof to the original theorem and compiles it in a sandbox. A second copy of Lean then compares the theorem with the original and checks the proof again. It only passes if the theorem is still the same, nothing was skipped, and it uses no extra axioms.
 4. `agent.py` sends the failed proofs and their errors back, with the broken spots marked, until a proof passes or it runs out of tries.
 
-By default a retry sees every earlier failure, and the oldest ones are dropped when they take up too much room. `--mode latest` shows it only the last one, and `--mode blind` starts from scratch. Comparing them shows whether the errors help or whether extra attempts do all the work. `--mode full latest` runs both, and they share every try where the model would see the same thing.
+A retry can see three different things, and comparing them is the experiment:
+
+| `--mode` | What the model sees on a retry |
+|---|---|
+| `full` (default) | every failed proof and its errors, dropping the oldest when they take up too much room |
+| `latest` | only the last failed proof and its errors |
+| `blind` | nothing, it starts from scratch |
+
+`--mode full latest` runs both, and they share every try where the model would see the same thing.
 
 ## Quick start
 
@@ -32,9 +42,10 @@ uv run agent.py mathd_algebra_10                     # watch it prove one
 uv run agent.py mathd_algebra_116 mathd_algebra_13   # or a few at once
 ```
 
-### Faster, on a rented GPU
+<details>
+<summary>Running the model on a rented GPU instead</summary>
 
-The GX10 is slow for quick experiments, so the model can also run on an H100 from [Modal](https://modal.com). It turns on when a request comes in and off after a minute without one. Lean still runs locally.
+The model can also run on an H100 from [Modal](https://modal.com), which is much faster but costs money. It turns on when a request comes in and off after about a minute without one. Lean still runs locally.
 
 ```bash
 uv run modal setup
@@ -44,6 +55,10 @@ mkdir -p ~/.config/lean-prover
 uv run modal workspace proxy-tokens allow YOUR_TOKEN_ID main   # the Modal-Key in that file
 uv run agent.py mathd_algebra_10 --server modal
 ```
+
+</details>
+
+## Tests
 
 `uv run test_prover.py` tests the checker and `uv run test_agent.py` tests the retry loop.
 
