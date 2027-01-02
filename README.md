@@ -13,7 +13,7 @@ The model is [Goedel-Prover-V2 8B](https://huggingface.co/Goedel-LM/Goedel-Prove
 3. `prover.py` attaches the proof to the original theorem and compiles it in a sandbox. A second copy of Lean then compares the theorem with the original and checks the proof again. It only passes if the theorem is still the same, nothing was skipped, and it uses no extra axioms.
 4. `agent.py` sends the failed proofs and their errors back, with the broken spots marked, until a proof passes or it runs out of tries.
 
-A retry can see four different things, and comparing them is the experiment:
+A retry can see five different things, and comparing them is the experiment:
 
 | `--mode` | What the model sees on a retry |
 |---|---|
@@ -21,6 +21,7 @@ A retry can see four different things, and comparing them is the experiment:
 | `latest` | only the last failed proof and its errors |
 | `blind` | nothing, it starts from scratch |
 | `restart` | the same as `full`, until it repeats an earlier proof. Then it forgets everything and starts over |
+| `patch` | only the step that broke, as its own small theorem. After 4 failed tries at it, it starts over |
 
 `--mode full latest` runs both, and they share every try where the model would see the same thing.
 
@@ -61,6 +62,6 @@ uv run agent.py mathd_algebra_10 --server modal
 
 ## Tests
 
-`uv run test_prover.py` tests the checker and `uv run test_agent.py` tests the retry loop.
+`uv run test_prover.py` tests the checker and `uv run test_agent.py` and `uv run test_patch.py` test the retry loop.
 
 Lean and Mathlib are pinned to the June 2024 versions the model was built around. Newer ones rename lemmas, which breaks proofs that should pass.

@@ -19,6 +19,7 @@ from model import (
     get_proof,
     wake_up,
 )
+from patch import finish, make_plan
 from prover import HEADER, CheckerError, check, fail
 
 ROOT = Path(__file__).parent
@@ -44,6 +45,9 @@ FALSE = {
     "mathd_numbertheory_126": "a = 1480 also fits",
     "imo_1982_p1": "minus stops at 0 for whole numbers, so f 1982 can be 661",
 }
+
+# patch: how many tries one broken step gets before we give up on the whole proof
+PIECE_TRIES = 4
 
 # goedel's own wording for a retry
 RETRY = """The proof (Round {}) is not correct. Following is the compilation error message, where we use <error></error> to signal the position of the error.
@@ -135,11 +139,65 @@ def one_try(server, name, statement, messages, live):
     }
 
 
+def next_job(server, name, statement, tries, mode):
+    # what to ask next: the messages, which tries are in there, which theorem it's about, and
+    # which piece that is (None for the whole problem)
+    old = list(enumerate(tries, start=1))
+    target, piece = {"name": name, "statement": statement}, None
+    if mode == "patch":
+        # the last proof we cut up, and everything after it
+        planned = [n for n, attempt in old if attempt["plan"]]
+        if planned:
+            pieces = tries[planned[-1] - 1]["plan"]["pieces"]
+            old = old[planned[-1] :]
+            solved = sum(attempt["piece_ok"] for _, attempt in old)
+            here = [x for x in old if x[1]["piece"] == solved + 1]
+            if solved < len(pieces) and len(here) < PIECE_TRIES:
+                # it only sees this piece and its own tries at it
+                old, target, piece = here, pieces[solved], solved + 1
+            else:
+                # a piece won't work, so the plan was probably bad. start over
+                old = [x for x in old if x[1]["piece"] is None]
+        mode = "restart"
+    first = first_message(HEADER + target["statement"])
+    messages, seen = build_messages(server, first, [a for _, a in old], mode)
+    return messages, [old[i - 1][0] for i in seen], target, piece
+
+
+def add_patch(name, statement, tries, attempt, tries_left):
+    # the extra steps of patch after a try: cut up a broken proof, or put the pieces together
+    attempt = {**attempt, "plan": None, "piece_ok": False}
+    if attempt["piece"] is None:
+        # cutting up the same proof again would give the same pieces
+        if attempt["reason"] == "lean error" and attempt["repeat_of"] is None:
+            code = attempt["helpers"], attempt["proof"]
+            with LEAN_SLOTS:
+                plan = make_plan(name, statement, *code, attempt["errors"])
+            # every piece takes at least one try
+            if plan and len(plan["pieces"]) <= tries_left:
+                attempt["plan"] = plan
+        return attempt
+    if not attempt["ok"]:
+        return attempt
+
+    attempt = {**attempt, "ok": False, "piece_ok": True, "reason": "piece passed"}
+    start = max(i for i, old in enumerate(tries) if old["plan"])
+    plan = tries[start]["plan"]
+    done = [old for old in [*tries[start + 1 :], attempt] if old["piece_ok"]]
+    if len(done) == len(plan["pieces"]):
+        # that was the last one. the whole proof still has to pass like any other
+        helpers, proof = finish(plan, [(x["helpers"], x["proof"]) for x in done])
+        with LEAN_SLOTS:
+            result = check(name, statement, proof, helpers)
+        if not result["ok"]:
+            result["reason"] = f"pieces passed, whole proof: {result['reason']}"
+        attempt = {**attempt, **result, "whole": {"helpers": helpers, "proof": proof}}
+    return attempt
+
+
 def solve(server, name, statement, tries, attempts, live, folder):
     # attempts is {mode: []}, and every try gets added to it. that way the caller still has them
     # if something breaks halfway
-    first = first_message(HEADER + statement)
-
     for i in range(tries):
         # when two modes are about to send the exact same thing, ask once and give both the same
         # answer. full and latest only differ from try 3 on, so a lucky start helps them equally
@@ -147,29 +205,46 @@ def solve(server, name, statement, tries, attempts, live, folder):
         for mode in attempts:
             if attempts[mode] and attempts[mode][-1]["ok"]:
                 continue
-            messages, seen = build_messages(server, first, attempts[mode], mode)
-            group = groups.setdefault(json.dumps(messages), (messages, seen, []))
-            group[2].append(mode)
+            job = next_job(server, name, statement, attempts[mode], mode)
+            groups.setdefault(json.dumps(job[0]), (job, []))[1].append(mode)
         if not groups:
             break
         if live:
             print(f"\n===== try {i + 1} of {tries}: the model is writing =====\n")
 
-        def work(group):
-            messages, seen, sharing = group
-            attempt = one_try(server, name, statement, messages, live)
-            attempt = {"modes": sharing, "saw": seen, **attempt}
+        def work(group, tries_left=tries - i - 1):
+            (messages, seen, target, piece), sharing = group
+            attempt = one_try(server, *target.values(), messages, live)
+            attempt = {"modes": sharing, "saw": seen, "piece": piece, **attempt}
             # save after every try, so a crash doesn't lose the earlier ones
             for mode in sharing:
-                # two modes can share this try but have different earlier ones
-                repeat = same_as(attempts[mode], attempt)
-                attempts[mode].append({**attempt, "repeat_of": repeat})
-                save(f"{folder}/{name}_{mode}.json", attempts[mode])
+                # two modes can share this try but have different earlier ones. a piece is only
+                # compared with other tries at the same piece
+                done = attempts[mode]
+                since = max((n for n, a in enumerate(done) if a.get("plan")), default=0)
+                before = [
+                    n
+                    for n, a in enumerate(done)
+                    if a["piece"] == piece and (piece is None or n > since)
+                ]
+                repeat = same_as([done[n] for n in before], attempt)
+                mine = {**attempt, "repeat_of": repeat and before[repeat - 1] + 1}
+                if mode == "patch":
+                    mine = add_patch(name, statement, done, mine, tries_left)
+                done.append(mine)
+                save(f"{folder}/{name}_{mode}.json", done)
             number = len(attempts[sharing[0]])
+            part = f" (piece {piece})" if piece else ""
             print(
-                f"\n===== {name}, {' + '.join(sharing)}, try {number}: "
+                f"\n===== {name}, {' + '.join(sharing)}, try {number}{part}: "
                 f"{attempt['reason']} ({attempt['new_tokens']} tokens) ====="
             )
+            if "patch" in sharing:
+                mine = attempts["patch"][-1]
+                if mine["plan"]:
+                    print(f"patch cut out {len(mine['plan']['pieces'])} broken steps")
+                if mine["reason"] != attempt["reason"]:
+                    print(f"patch: {mine['reason']}")
             if live and not attempt["ok"]:
                 print("\n\n".join(attempt["errors"]))
 
@@ -252,10 +327,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mode",
         nargs="+",
-        choices=["full", "latest", "blind", "restart"],
+        choices=["full", "latest", "blind", "restart", "patch"],
         default=["full"],
         help="what a retry sees: every failed try, only the latest one, nothing, or "
-        "every failed try until it repeats itself and starts over. "
+        "every failed try until it repeats itself and starts over. patch only asks for the "
+        "steps that broke. "
         "give more than one to compare them",
     )
     parser.add_argument(
