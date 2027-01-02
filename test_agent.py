@@ -128,7 +128,7 @@ def test_problems_that_end_together():
     # they all write results.json, and nothing may get lost or crash
     def solved(server, name, statement, tries, attempts, live, folder):
         for done in attempts.values():
-            done.append({"ok": True})
+            done.append({"ok": True, "repeat_of": None})
 
     real, agent.solve = agent.solve, solved
     try:
@@ -161,6 +161,56 @@ def test_server_error_keeps_what_is_solved():
         results = json.loads((Path(folder) / "results.json").read_text())
     assert results["foo"]["full"] == "solved on try 3"
     assert results["foo"]["latest"].startswith("stopped")
+
+
+def test_repeated_proof_is_counted():
+    # try 3 is try 1 again, with a comment and other spacing
+    def write(n):
+        if n == 3:
+            text = WRONG.format(1).replace("  exact", "  -- again\n    exact")
+            return text, True
+        return wrong(n)
+
+    for mode in ["full", "blind"]:
+        saved, _ = play(write, [mode])
+        assert [a["repeat_of"] for a in saved[mode]] == [None, None, 1]
+
+
+def test_no_proof_is_not_a_repeat():
+    saved, _ = play(lambda n: ("I don't know", True))
+    assert [a["repeat_of"] for a in saved["full"]] == [None, None, None]
+
+
+def test_shared_try_is_compared_per_mode():
+    # full and latest split on try 3 and both get cut off, so they share try 4 from scratch.
+    # only the mode that wrote that proof before has repeated itself
+    def write(n):
+        if n in (3, 4):
+            return WRONG.format(n) + "\nand then", False
+        return wrong(3 if n == 5 else n)
+
+    saved, seen = play(write, ["full", "latest"], tries=4)
+    assert len(seen) == 5
+    repeats = [saved[mode][3]["repeat_of"] for mode in ["full", "latest"]]
+    assert sorted(repeats, key=str) == [3, None]
+
+
+def test_false_problems_are_skipped():
+    valid = {"good": "a", "aime_1984_p5": "b"}
+    assert agent.pick([], True, valid) == {"good": "a"}
+    assert agent.pick(["good"], False, valid) == {"good": "a"}
+    # false, not there, nothing given, and both given
+    for names, everything in [
+        (["aime_1984_p5"], False),
+        (["nope"], False),
+        ([], False),
+        (["good"], True),
+    ]:
+        try:
+            agent.pick(names, everything, valid)
+        except ValueError:
+            continue
+        raise AssertionError(f"should have refused {names}, {everything}")
 
 
 if __name__ == "__main__":

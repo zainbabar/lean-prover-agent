@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -32,6 +33,18 @@ MODEL_SLOTS = {name: threading.Semaphore(n) for name, n in AT_ONCE.items()}
 # the most tokens the model can handle at once, with the problem, the history and its answer
 WINDOW = 40960
 
+# these are false the way they're written in lean, so no proof can pass and we skip them.
+# each one has a counterexample that lean checked
+FALSE = {
+    "aime_1984_p5": "a = -64, b = 8 fits, because log ignores the minus sign",
+    "aime_1988_p3": "x = 1 fits, because every log in it is 0",
+    "amc12a_2002_p21": "the third term can be anything, so 3 terms can pass 10000",
+    "amc12a_2020_p13": "1 / c is 0 for whole numbers, so b can be anything",
+    "imo_1962_p4": "x = 0 is listed as a solution, but it isn't one",
+    "mathd_numbertheory_126": "a = 1480 also fits",
+    "imo_1982_p1": "minus stops at 0 for whole numbers, so f 1982 can be 661",
+}
+
 # goedel's own wording for a retry
 RETRY = """The proof (Round {}) is not correct. Following is the compilation error message, where we use <error></error> to signal the position of the error.
 
@@ -45,6 +58,21 @@ def save(path, data):
     new = Path(f"{path}.new")
     new.write_text(json.dumps(data, indent=2, ensure_ascii=False))
     new.replace(path)
+
+
+def same_as(tries, attempt):
+    # the first earlier try with this exact proof, or None if it's new.
+    # comments and spaces don't count. we only write it down, the model never hears about it
+    def strip(a):
+        code = re.sub(r"/-.*?-/", "", a["helpers"] + a["proof"], flags=re.DOTALL)
+        return "".join(re.sub(r"--.*", "", code).split())
+
+    if attempt["proof"] is None:
+        return None
+    for number, old in enumerate(tries, start=1):
+        if old["proof"] is not None and strip(old) == strip(attempt):
+            return number
+    return None
 
 
 def build_messages(server, first, tries, mode):
@@ -127,7 +155,9 @@ def solve(server, name, statement, tries, attempts, live, folder):
             attempt = {"modes": sharing, "saw": seen, **attempt}
             # save after every try, so a crash doesn't lose the earlier ones
             for mode in sharing:
-                attempts[mode].append(attempt)
+                # two modes can share this try but have different earlier ones
+                repeat = same_as(attempts[mode], attempt)
+                attempts[mode].append({**attempt, "repeat_of": repeat})
                 save(f"{folder}/{name}_{mode}.json", attempts[mode])
             number = len(attempts[sharing[0]])
             print(
@@ -144,6 +174,7 @@ def solve(server, name, statement, tries, attempts, live, folder):
 def run_all(server, problems, tries, modes, folder):
     # problems is {name: statement}. returns True if nothing broke along the way
     results = {}
+    retries = {mode: [] for mode in modes}
     lock = threading.Lock()
 
     def run(name):
@@ -167,6 +198,8 @@ def run_all(server, problems, tries, modes, folder):
         # one at a time, they all write the same file
         with lock:
             results[name] = result
+            for mode, done in attempts.items():
+                retries[mode] += done[1:]
             save(f"{folder}/results.json", results)
 
     with ThreadPoolExecutor(AT_ONCE[server["name"]]) as pool:
@@ -176,16 +209,38 @@ def run_all(server, problems, tries, modes, folder):
     for name in problems:
         for mode, result in results[name].items():
             print(f"{name}, {mode}: {result}")
+    print()
+    for mode, done in retries.items():
+        repeats = sum(attempt["repeat_of"] is not None for attempt in done)
+        print(f"{mode}: {repeats} of {len(done)} retries repeated an earlier proof")
     stopped = [name for name in problems if "stopped" in str(results[name])]
     if stopped:
         print(f"\n{len(stopped)} problems stopped early, so this run isn't complete")
     return not stopped
 
 
+def pick(names, everything, valid):
+    # which problems to run, as {name: statement}. valid is {name: statement} too
+    if everything == bool(names):
+        raise ValueError("give some problem names, or --all")
+    if everything:
+        return {name: valid[name] for name in valid if name not in FALSE}
+    for name in names:
+        if name in FALSE:
+            raise ValueError(f"{name} is false as written: {FALSE[name]}")
+    missing = [name for name in names if name not in valid]
+    if missing:
+        raise ValueError(f"not in the valid half of minif2f: {missing}")
+    return {name: valid[name] for name in names}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "names", nargs="+", help="problems from the valid half of minif2f"
+        "names", nargs="*", help="problems from the valid half of minif2f"
+    )
+    parser.add_argument(
+        "--all", action="store_true", help="every valid problem that isn't known false"
     )
     parser.add_argument("--tries", type=int, default=4)
     parser.add_argument(
@@ -209,11 +264,12 @@ if __name__ == "__main__":
 
     # only the valid half, so we can't touch the test problems by accident
     lines = (ROOT / "data" / "minif2f.jsonl").read_text().splitlines()
-    valid = {p["name"]: p for p in map(json.loads, lines) if p["split"] == "valid"}
-    missing = [name for name in args.names if name not in valid]
-    if missing:
-        parser.error(f"not in the valid half of minif2f: {missing}")
-    problems = {name: valid[name]["statement"] for name in args.names}
+    problems = [p for p in map(json.loads, lines) if p["split"] == "valid"]
+    valid = {p["name"]: p["statement"] for p in problems}
+    try:
+        problems = pick(args.names, args.all, valid)
+    except ValueError as error:
+        parser.error(str(error))
     if len(problems) == 1:
         print(*problems.values())
 
