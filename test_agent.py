@@ -176,6 +176,25 @@ def test_repeated_proof_is_counted():
         assert [a["repeat_of"] for a in saved[mode]] == [None, None, 1]
 
 
+def test_restart_forgets_after_a_repeat():
+    # try 3 repeats try 2, so try 4 starts over and try 5 only sees try 4
+    saved, seen = play(lambda n: wrong(2 if n == 3 else n), ["restart"], tries=5)
+    assert [a["saw"] for a in saved["restart"]] == [[], [1], [1, 2], [], [4]]
+    assert seen[3] == seen[0]
+    # it's a new conversation, so the rounds count from 0 again
+    assert "(Round 0)" in seen[4] and "wrong_number_4" in seen[4]
+
+
+def test_restart_is_full_until_a_repeat():
+    # no repeats, so they never split and every try is only asked once
+    saved, seen = play(wrong, ["full", "restart"], tries=4)
+    assert len(seen) == 4
+    assert saved["restart"][3]["saw"] == [1, 2, 3]
+    # with a repeat on try 3 they share three tries, then split
+    _, seen = play(lambda n: wrong(2 if n == 3 else n), ["full", "restart"], tries=4)
+    assert len(seen) == 5
+
+
 def test_no_proof_is_not_a_repeat():
     saved, _ = play(lambda n: ("I don't know", True))
     assert [a["repeat_of"] for a in saved["full"]] == [None, None, None]

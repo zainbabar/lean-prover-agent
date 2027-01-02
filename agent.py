@@ -79,11 +79,17 @@ def build_messages(server, first, tries, mode):
     # what the model gets to see, and which of its earlier tries are in there.
     # full: every failed answer and what lean said about it. latest: only the last one.
     # blind: nothing, so every try starts from scratch
+    # restart: like full, but once it repeats an earlier proof it forgets everything
     seen = []
+    start = 0  # how many tries came before the last restart
     for number, attempt in enumerate(tries, start=1):
         if attempt["reason"] == "no room":
             # it needs more room, so forget everything and start over
             seen = []
+        elif mode == "restart" and attempt["repeat_of"] is not None:
+            # it's stuck, so start a new conversation
+            seen = []
+            start = number
         else:
             seen.append(number)
     if mode == "blind":
@@ -95,7 +101,7 @@ def build_messages(server, first, tries, mode):
         messages = [first]
         for number in seen:
             attempt = tries[number - 1]
-            feedback = RETRY.format(number - 1, attempt["feedback"])
+            feedback = RETRY.format(number - 1 - start, attempt["feedback"])
             messages.append({"role": "assistant", "content": attempt["answer"]})
             messages.append({"role": "user", "content": feedback})
         # keep a quarter of the window free for the answer, like goedel does
@@ -246,9 +252,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mode",
         nargs="+",
-        choices=["full", "latest", "blind"],
+        choices=["full", "latest", "blind", "restart"],
         default=["full"],
-        help="what a retry sees: every failed try, only the latest one, or nothing. "
+        help="what a retry sees: every failed try, only the latest one, nothing, or "
+        "every failed try until it repeats itself and starts over. "
         "give more than one to compare them",
     )
     parser.add_argument(

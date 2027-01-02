@@ -13,13 +13,14 @@ The model is [Goedel-Prover-V2 8B](https://huggingface.co/Goedel-LM/Goedel-Prove
 3. `prover.py` attaches the proof to the original theorem and compiles it in a sandbox. A second copy of Lean then compares the theorem with the original and checks the proof again. It only passes if the theorem is still the same, nothing was skipped, and it uses no extra axioms.
 4. `agent.py` sends the failed proofs and their errors back, with the broken spots marked, until a proof passes or it runs out of tries.
 
-A retry can see three different things, and comparing them is the experiment:
+A retry can see four different things, and comparing them is the experiment:
 
 | `--mode` | What the model sees on a retry |
 |---|---|
 | `full` (default) | every failed proof and its errors, dropping the oldest when they take up too much room |
 | `latest` | only the last failed proof and its errors |
 | `blind` | nothing, it starts from scratch |
+| `restart` | the same as `full`, until it repeats an earlier proof. Then it forgets everything and starts over |
 
 `--mode full latest` runs both, and they share every try where the model would see the same thing.
 
