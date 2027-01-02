@@ -1,10 +1,11 @@
 # tests for patch mode, with a fake model. run with: uv run test_patch.py
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import agent
-from patch import make_plan
-from prover import check
+from patch import find_slow, make_plan
+from prover import HEADER, check, fail
 
 NAME = "foo"
 STATEMENT = "theorem foo (n : ℕ) (hn : 2 < n) : n * n + n > 11 := by"
@@ -145,14 +146,70 @@ def test_same_problem_again_is_not_a_piece():
     assert plan_for(STATEMENT, proof) is None
 
 
+def slow_parts(proof):
+    found = find_slow(STATEMENT, "", proof, threading.Semaphore(4))
+    if found is None:
+        return None
+    # the line of our own code that each error points at
+    lines = f"{HEADER}\n\n{STATEMENT}\n{proof}".split("\n")
+    at = [
+        lines[int(e.split(":")[0].removeprefix("line ")) - 1].strip() for e in found[0]
+    ]
+    return at, found[1]
+
+
+def test_finds_the_slow_step():
+    # the slow one is inside another step, and the timeout hid a normal error further down
+    at, feedback = slow_parts("""
+  have h₁ : n * n ≥ 9 := by
+    have h₃ : 1 + 1 = 2 := by
+      sleep 60000
+      rfl
+    have := Nat.mul_le_mul hn hn
+    omega
+  have h₂ : n ≥ 3 := by
+    exact wrong_two
+  omega""")
+    assert at == ["have h₃ : 1 + 1 = 2 := by", "exact wrong_two"]
+    assert "<error>have h₃" in feedback[0] and "timed out" in feedback[0]
+    assert "<error>wrong_two</error>" in feedback[1]
+
+
+def test_slow_part_after_the_steps():
+    at, _ = slow_parts("\n  have h₂ : n ≥ 3 := by omega\n  sleep 60000\n  omega")
+    assert at == ["sleep 60000"]
+
+
+def test_nothing_is_slow():
+    assert slow_parts("\n  have h₂ : n ≥ 3 := by omega\n  nlinarith") is None
+
+
+def test_model_is_told_what_was_slow():
+    # the checker says it timed out, and we say which step. then patch can cut that step out
+    real = agent.check, agent.find_slow
+    line = HEADER.count("\n") + 2 + 1 + 3
+    slow = [f"line {line}: timed out"], ["<error>have h₁</error> is slow"]
+    agent.check = lambda *args: fail("timed out", ["timed out after 60s"])
+    agent.find_slow = lambda *args: slow
+    try:
+        full, seen = play([whole(), whole()], ["full"])
+        patch, _ = play([whole(), whole(), whole()])
+    finally:
+        agent.check, agent.find_slow = real
+    assert full["full"][0]["reason"] == "timed out"
+    assert "<error>have h₁</error> is slow" in seen[1]
+    assert patch["patch"][0]["plan"]
+
+
 if __name__ == "__main__":
     tests = {k: v for k, v in globals().items() if k.startswith("test_")}
     with ThreadPoolExecutor(3) as pool:
         # the ones with a fake model swap parts of agent.py, so those can't run together
-        plans = [pool.submit(tests.pop(k)) for k in list(tests)[6:]]
-        for name, test in tests.items():
-            test()
+        alone = [k for k, test in tests.items() if "play" in test.__code__.co_names]
+        rest = {k: pool.submit(tests[k]) for k in tests if k not in alone}
+        for name in alone:
+            tests[name]()
             print("ok", name)
-        for plan in plans:
-            plan.result()
-    print("ok, and", len(plans), "tests for cutting up proofs")
+        for name, test in rest.items():
+            test.result()
+            print("ok", name)

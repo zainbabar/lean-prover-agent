@@ -19,7 +19,7 @@ from model import (
     get_proof,
     wake_up,
 )
-from patch import finish, make_plan
+from patch import find_slow, finish, make_plan
 from prover import HEADER, CheckerError, check, fail
 
 ROOT = Path(__file__).parent
@@ -124,6 +124,11 @@ def one_try(server, name, statement, messages, live):
     else:
         with LEAN_SLOTS:
             result = check(name, statement, proof, helpers)
+        if finished and result["reason"] == "timed out":
+            # "timed out" alone gives the model nothing to fix, so show it the slow step
+            slow = find_slow(statement, helpers, proof, LEAN_SLOTS)
+            if slow:
+                result = fail("timed out", *slow)
     if not finished and not result["ok"]:
         # all we have is a sketch, so what lean says about it doesn't mean much
         result = fail("no room", ["ran out of room before finishing the proof"])
@@ -169,7 +174,9 @@ def add_patch(name, statement, tries, attempt, tries_left):
     attempt = {**attempt, "plan": None, "piece_ok": False}
     if attempt["piece"] is None:
         # cutting up the same proof again would give the same pieces
-        if attempt["reason"] == "lean error" and attempt["repeat_of"] is None:
+        # the errors need line numbers, and a timeout only has those if we found the slow step
+        located = attempt["errors"] and attempt["errors"][0].startswith("line ")
+        if located and attempt["repeat_of"] is None:
             code = attempt["helpers"], attempt["proof"]
             with LEAN_SLOTS:
                 plan = make_plan(name, statement, *code, attempt["errors"])
